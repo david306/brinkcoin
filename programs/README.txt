@@ -19,6 +19,7 @@ THE EASY WAY
           as a page that only this computer can see. Keep the small black
           window open while you use it; closing it closes the wallet.
           (brinkcoin-wallet --text  opens the old text menu instead.)
+          While it is open, the wallet is also a node (see below).
 
 MINING TO YOUR OWN ADDRESS WITH A .BAT FILE (WINDOWS)
   1. Right-click mine-pool.bat and choose Edit: it opens in Notepad.
@@ -59,6 +60,23 @@ Both programs keep a verified copy of the chain in brinkcoin-data/chain.jsonl.
   - While the miner or the wallet is open, it looks for new blocks every
     10 seconds. Both programs share the same copy: when both are open, one
     downloads and the other reads the same file.
+
+THE WALLET IS ALSO A NODE
+While brinkcoin-wallet is open it checks every block itself, keeps the whole
+chain on your computer and answers other Brinkcoin programs on port 8333,
+like the site's node does. Its Node screen shows the addresses:
+  - http://127.0.0.1:8333 for programs on the same computer;
+  - an address starting with your network number for your other computers.
+To make a miner or another wallet use your node, add  --node  and that
+address, for example:
+  brinkcoin mine --wallet main --node http://127.0.0.1:8333
+Blocks and transfers sent to your node are checked there, then passed on to
+the site's node, which still decides which block comes next. If the site
+cannot be reached, your node keeps serving the copy it has.
+Windows may ask whether the program may use the network: answer yes to let
+your other computers reach the node. Your keys never leave the wallet.
+  brinkcoin-wallet --no-node          opens the wallet without the node
+  brinkcoin-wallet --node-port 9000   uses another port
 
 brinkcoin-wallet works out your balance from that copy.
 It also tells you when coins arrive, shows how many confirmations each

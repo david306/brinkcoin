@@ -18,7 +18,7 @@ import {
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { availableParallelism } from "node:os";
+import { availableParallelism, networkInterfaces } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
@@ -1192,7 +1192,7 @@ const HELP = `Brinkcoin (${COIN.symbol}) — node, wallet, miner and pool
   brinkcoin mine   --wallet <name or address> --pool http://address:8444
   brinkcoin mine   --wallet <name or address> --cpu [--threads 4]
   brinkcoin pool   [--port 8444] [--fee 2] [--node url]
-  brinkcoin wallet-app [--text]                               (the wallet, in a window; --text for the text menu)
+  brinkcoin wallet-app [--text]                               (the wallet, in a window, also a node on port 8333; --text for the text menu, --no-node, --node-port)
   brinkcoin ai <name>                                         (your AI credit)
   brinkcoin ai <name> topup <amount>                          (move BRK to your AI credit)
   brinkcoin ai <name> ask "your question" [--miners]          (one answer from Brink AI)
@@ -1769,6 +1769,113 @@ function openBrowser(url: string): boolean {
 
 const WALLET_NAME = /^[A-Za-z0-9_-]{1,30}$/;
 
+/** An open wallet looks for new blocks this often, so the node it runs stays close to the newest block. */
+const WALLET_NODE_SYNC_MS = 4000;
+
+/**
+ * The wallet is also a node: it hands the blocks it verified to any Brinkcoin program that asks,
+ * on this computer or another one, and passes new transfers and blocks on to the node it follows
+ * after checking them itself. It never touches the wallet keys.
+ */
+async function serveWalletNode(
+  o: Options,
+  copy: ReturnType<typeof openChainCopy>,
+  upstream: string,
+  pending: () => Tx[],
+  setPending: (list: Tx[]) => void,
+) {
+  const port = Number(flag(o, "node-port", "8333"));
+  let answered = 0;
+  const chain = () => copy.chain();
+  const address = (url: URL) => {
+    const value = url.searchParams.get("address") ?? "";
+    if (!ADDRESS.test(value)) throw new Error("invalid address");
+    return value;
+  };
+  const routes: Record<string, Handler> = {
+    "GET /info": () => ({
+      coin: COIN,
+      height: copy.tip().index,
+      lastHash: copy.tip().hash,
+      lastTime: copy.tip().timestamp,
+      difficulty: nextDifficulty(chain()),
+      pending: pending().length,
+      peers: [upstream],
+      synced: copy.isSynced(),
+    }),
+    "GET /chain": (url) => {
+      const from = Math.max(0, Number(url.searchParams.get("from")) || 0);
+      return chain().slice(from, from + PAGE);
+    },
+    "GET /pending": () => pending(),
+    "GET /balance": (url) => {
+      const a = address(url);
+      return {
+        address: a,
+        balance: getBalance(chain(), a),
+        spendable: getSpendable(chain(), pending(), a),
+        nextSeq: getNextSeq(chain(), pending(), a),
+      };
+    },
+    "GET /history": (url) => txHistory(chain(), pending(), address(url)).slice(0, 100),
+    "GET /template": (url) => buildCandidate(chain(), pending(), address(url), Date.now()),
+    "GET /stats": () => request(`${upstream}/stats`),
+    "POST /tx": async (_url, body) => {
+      if (!isTx(body)) throw new Error("malformed transaction");
+      if (pending().some((tx) => tx.id === body.id)) return { ok: true, known: true };
+      const reason = checkNewTx(chain(), pending(), body, copy.tip().index + 1);
+      if (reason) throw new Error(reason);
+      const result = await request(`${upstream}/tx`, body);
+      setPending(await copy.waiting());
+      return result;
+    },
+    "POST /block": async (_url, body) => {
+      if (!isBlock(body)) throw new Error("malformed block");
+      const tip = copy.tip();
+      if (body.index <= tip.index) {
+        if (chain()[body.index]?.hash === body.hash) return { ok: true, known: true };
+        throw new Error("Another block already holds this place.");
+      }
+      const reason = checkBlock(chain(), body) ?? checkTime(tip, body);
+      if (reason) throw new Error(reason);
+      const result = await request(`${upstream}/block`, body);
+      await copy.sync(true);
+      return result;
+    },
+  };
+  const server = createServer(async (req, res) => {
+    try {
+      if (req.method === "OPTIONS") return reply(res, 204, null);
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const handler = routes[`${req.method} ${url.pathname}`];
+      if (!handler) return reply(res, 404, { error: "unknown address" });
+      const body = req.method === "POST" ? await readBody(req) : null;
+      const result = await handler(url, body);
+      answered++;
+      reply(res, 200, result);
+    } catch (error) {
+      reply(res, 400, { error: error instanceof Error ? error.message : "error" });
+    }
+  });
+  const started = await new Promise<boolean>((resolve) => {
+    server.once("error", () => resolve(false));
+    server.listen(port, "0.0.0.0", () => resolve(true));
+  });
+  if (!started) {
+    console.log(`The node could not start: port ${port} is already used on this computer. The wallet works without it.`);
+    return null;
+  }
+  server.on("error", () => {});
+  /** The address other computers on the same network can use. */
+  const lan = (): string | null => {
+    for (const list of Object.values(networkInterfaces())) {
+      for (const net of list ?? []) if (net.family === "IPv4" && !net.internal) return `http://${net.address}:${port}`;
+    }
+    return null;
+  };
+  return { port, lan, answered: () => answered };
+}
+
 /**
  * The wallet with a real window. The program keeps the keys and the copy of the chain; the page
  * only shows them and asks for actions. It listens on this computer alone, and every request must
@@ -1821,7 +1928,8 @@ async function runWalletWindow(o: Options) {
     seenBalance = now;
   };
   await follow();
-  copy.keep(SYNC_EVERY_MS, () => void follow().catch(() => {}));
+  copy.keep(WALLET_NODE_SYNC_MS, () => void follow().catch(() => {}));
+  const served = flag(o, "no-node", "") === "true" ? null : await serveWalletNode(o, copy, node, () => pending, (list) => (pending = list));
 
   /** Builds the transfer the page asked for, checked against the copy of the chain. */
   const prepare = async (toInput: unknown, amountInput: unknown) => {
@@ -1864,6 +1972,7 @@ async function runWalletWindow(o: Options) {
         fee: TX_FEE,
         news: said,
         network,
+        node: served && { port: served.port, local: `http://127.0.0.1:${served.port}`, lan: served.lan(), answered: served.answered(), upstream: node },
         contacts: contacts.load(),
         wallets: Object.values(store.load()).map((w) => ({ name: w.name, address: w.address, balance: getBalance(chain, w.address) })),
         historyTotal: entries.length,
@@ -1997,6 +2106,8 @@ async function runWalletWindow(o: Options) {
   console.log(`  BRINKCOIN WALLET (${COIN.symbol})`);
   console.log("==============================================");
   console.log(`  Wallet: ${name} · ${seenBalance} ${COIN.symbol} · block ${tip().index}`);
+  if (served) console.log(`  Node: on, port ${served.port} (other Brinkcoin programs can use http://127.0.0.1:${served.port})`);
+  else console.log("  Node: off");
   console.log("");
   if (flag(o, "no-open", "") !== "true") openBrowser(address);
   console.log("  The wallet opens in your browser. If it does not, copy this address into it:");

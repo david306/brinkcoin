@@ -72,6 +72,7 @@ ul.list li:first-child{border-top:0}
     <button data-tab="activity">Activity</button>
     <button data-tab="contacts">Contacts</button>
     <button data-tab="ai">Brink AI</button>
+    <button data-tab="node">Node</button>
     <button data-tab="wallets">Wallets and backup</button>
   </nav>
   <div class="status" role="status"><span class="dot" id="dot"></span><span id="sync">Starting…</span></div>
@@ -97,6 +98,28 @@ ul.list li:first-child{border-top:0}
     <div class="card">
       <h2>Latest activity</h2>
       <ul class="list" id="h-latest"></ul>
+    </div>
+  </section>
+
+  <section id="node" hidden>
+    <h1>Node</h1>
+    <p class="lead">While this wallet is open, it is also a Brinkcoin node: it checks every block itself, keeps the whole blockchain on this computer and hands it to other Brinkcoin programs.</p>
+    <div class="card top">
+      <h2>Status</h2>
+      <p id="n-status">…</p>
+      <div class="grid3" style="margin-top:12px">
+        <div><span class="dim small">Blocks verified here</span><b id="n-height">…</b></div>
+        <div><span class="dim small">Requests answered</span><b id="n-answered">…</b></div>
+        <div><span class="dim small">Follows</span><b id="n-upstream" style="overflow-wrap:anywhere;font-size:13px">…</b></div>
+      </div>
+    </div>
+    <div class="card" id="n-how">
+      <h2>Addresses of this node</h2>
+      <p class="dim small">For programs on this computer</p>
+      <p class="mono" id="n-local" style="overflow-wrap:anywhere"></p>
+      <p class="dim small" style="margin-top:10px">For other computers on the same network</p>
+      <p class="mono" id="n-lan" style="overflow-wrap:anywhere"></p>
+      <p class="dim small" style="margin-top:10px">Add <span class="mono">--node</span> and one of these addresses when starting a miner or another wallet to make it use this node. New blocks and transfers sent to this node are checked here, then passed on to the node it follows.</p>
     </div>
   </section>
 
@@ -238,6 +261,14 @@ function render() {
   $("h-rate").textContent = s.network ? rate(s.network.hashrate) : "—";
   $("h-reward").textContent = s.network ? fmt(s.network.reward) + " BRK" : "—";
   say("h-news", s.news);
+  const nd = s.node;
+  $("n-status").textContent = nd ? "On, port " + nd.port + (s.synced ? " · in sync" : " · serving the copy on this computer while the network cannot be reached") : "Off. Another program uses the node's port, or the wallet was started with --no-node.";
+  $("n-how").hidden = !nd;
+  $("n-height").textContent = fmt(s.height);
+  $("n-answered").textContent = nd ? fmt(nd.answered) : "—";
+  $("n-upstream").textContent = nd ? nd.upstream : "—";
+  $("n-local").textContent = nd ? nd.local : "";
+  $("n-lan").textContent = nd ? (nd.lan || "No network address found on this computer.") : "";
   document.querySelectorAll(".f-fee").forEach((e) => (e.textContent = s.fee));
   $("s-can").textContent = "You can send up to " + fmt(Math.max(0, s.spendable - s.fee)) + " BRK.";
   $("r-address").textContent = s.address;
