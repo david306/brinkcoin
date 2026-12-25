@@ -1,0 +1,17 @@
+{
+  "name": "brinkcoin-core",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bash programs/build.sh build",
+    "build:all": "bash programs/build.sh build all",
+    "test": "vitest run --maxWorkers=2"
+  },
+  "dependencies": {
+    "@noble/curves": "2.5.2",
+    "@noble/hashes": "2.5.1"
+  },
+  "devDependencies": {
+    "vitest": "4.1.12"
+  }
+}

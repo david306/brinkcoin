@@ -1,0 +1,2262 @@
+// Brinkcoin command-line programs: node, wallet, miner and pool.
+// They apply the same rules as the web app (src/lib/chain.ts and src/lib/pool.ts).
+// Bundle into one file with: bun build programs/brinkcoin.ts --target=node --outfile brinkcoin.mjs
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  statSync,
+  truncateSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { availableParallelism } from "node:os";
+import { join, resolve as resolvePath } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+
+import {
+  type Block,
+  type BlockHeader,
+  type Tx,
+  type Wallet,
+  AI_ADDRESS,
+  COIN,
+  FEE_FROM_HEIGHT,
+  TX_FEE,
+  buildCandidate,
+  checkBlock,
+  checkNewTx,
+  createGenesis,
+  createWallet,
+  getBalance,
+  getNextSeq,
+  getSpendable,
+  hashBlock,
+  headerPrefix,
+  importWallet,
+  meetsDifficulty,
+  mineChunk,
+  nextDifficulty,
+  requiredFee,
+  shareDifficulty,
+  signTx,
+  txHistory,
+  validateChain,
+} from "../src/lib/chain";
+import { type AiTurn, type AiVia, AI_MAX_ANSWER, signAiRequest, signAiWork, trimHistory } from "../src/lib/ai";
+import { askAiMiners, streamAiAnswer } from "../src/lib/ai-client";
+import { GPU_NONCE_MAX, GPU_NONCE_MIN } from "../src/lib/gpu-job";
+import { type GpuMiner, GPU_MAX_BATCH, createGpuMiner } from "../src/lib/gpu-miner";
+import { type Payout, POOL_PAYOUT_MIN, POOL_SLICE_STEP, computePayouts, settleOwed, nonceBase as sliceBase, pickSlice, shareTerms } from "../src/lib/pool";
+import { ONLINE_NODES } from "../src/lib/site";
+import { WALLET_PAGE } from "./wallet-page";
+
+// The online node hosted by the Brinkcoin site (reachable once the site is published).
+let DEFAULT_NODE: string = ONLINE_NODES[0];
+
+/** Keeps the first address of the online node that answers. */
+async function findOnlineNode() {
+  for (const url of ONLINE_NODES) {
+    const ok = await fetch(`${url}/info`, { signal: AbortSignal.timeout(8000) }).then((r) => r.ok, () => false);
+    if (ok) {
+      DEFAULT_NODE = url;
+      return;
+    }
+  }
+  console.log("Warning: the online node is not answering. The Brinkcoin site is not published yet, or the internet is down.");
+  console.log("The program stays open and keeps trying by itself.\n");
+}
+/** A node on this computer can be asked every second; the online one is asked less often. */
+const pollMs = (url: string) => (/\/\/(127\.0\.0\.1|localhost)/.test(url) ? 1000 : 3000);
+const MAX_FUTURE_MS = 2 * 60 * 1000;
+const PAGE = 500;
+const ADDRESS = new RegExp(`^${COIN.symbol}[0-9a-f]{32}$`);
+
+// ---------- small helpers ----------
+
+type Options = { args: string[]; flags: Record<string, string[]> };
+
+function parseArgs(argv: string[]): Options {
+  const args: string[] = [];
+  const flags: Record<string, string[]> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const item = argv[i] ?? "";
+    if (item.startsWith("--")) {
+      const next = argv[i + 1];
+      const value = next !== undefined && !next.startsWith("--") ? (i++, next) : "true";
+      (flags[item.slice(2)] ??= []).push(value);
+    } else args.push(item);
+  }
+  return { args, flags };
+}
+
+const flag = (o: Options, name: string, fallback: string) => o.flags[name]?.at(-1) ?? fallback;
+const trimUrl = (url: string) => url.replace(/\/+$/, "");
+const log = (text: string) => console.log(`[${new Date().toLocaleTimeString("en-GB")}] ${text}`);
+
+/** True while the menu is on screen: a mistake then goes back to the menu instead of closing the window. */
+let inMenu = false;
+
+function fail(text: string): never {
+  if (inMenu) throw new Error(text);
+  console.error(`Error: ${text}`);
+  process.exit(1);
+}
+
+/** timeoutMs 0 waits as long as the answer takes. */
+async function request(url: string, body?: unknown, timeoutMs = 15_000): Promise<any> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+    });
+  } catch {
+    throw new Error(`cannot reach ${url}`);
+  }
+  const data: any = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(data?.error ?? `answer ${res.status} from ${url}`);
+  return data;
+}
+
+function readBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const parts: Buffer[] = [];
+    req.on("data", (part: Buffer) => {
+      size += part.length;
+      if (size > 2_000_000) {
+        reject(new Error("request too large"));
+        req.destroy();
+      } else parts.push(part);
+    });
+    req.on("end", () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(parts).toString("utf8") || "null"));
+      } catch {
+        reject(new Error("invalid JSON"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function reply(res: ServerResponse, status: number, data: unknown) {
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "access-control-allow-origin": "*",
+    "access-control-allow-headers": "content-type",
+  });
+  res.end(JSON.stringify(data));
+}
+
+class Html {
+  constructor(readonly body: string) {}
+}
+
+type Handler = (url: URL, body: unknown) => Promise<unknown> | unknown;
+
+function serve(port: number, routes: Record<string, Handler>, name: string) {
+  const server = createServer(async (req, res) => {
+    try {
+      if (req.method === "OPTIONS") return reply(res, 204, null);
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const handler = routes[`${req.method} ${url.pathname}`];
+      if (!handler) return reply(res, 404, { error: "unknown address" });
+      const body = req.method === "POST" ? await readBody(req) : null;
+      const result = await handler(url, body);
+      if (result instanceof Html) {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(result.body);
+      } else reply(res, 200, result);
+    } catch (error) {
+      reply(res, 400, { error: error instanceof Error ? error.message : "error" });
+    }
+  });
+  server.on("error", (error: NodeJS.ErrnoException) =>
+    fail(error.code === "EADDRINUSE" ? `port ${port} is already in use.` : error.message),
+  );
+  server.listen(port, "0.0.0.0", () => log(`${name} listening on port ${port}`));
+}
+
+// ---------- shapes received from the network ----------
+
+const isStr = (v: unknown): v is string => typeof v === "string" && v.length <= 200;
+const isInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+
+function isTx(v: any): v is Tx {
+  return (
+    v && isStr(v.id) && (v.from === null || isStr(v.from)) && isStr(v.to) && isInt(v.amount) &&
+    isInt(v.fee) && isInt(v.seq) && isStr(v.publicKey) && isStr(v.signature)
+  );
+}
+
+function isBlock(v: any): v is Block {
+  return (
+    v && isInt(v.index) && isInt(v.timestamp) && isStr(v.prevHash) && isInt(v.difficulty) &&
+    isStr(v.miner) && isInt(v.nonce) && isStr(v.hash) && Array.isArray(v.txs) &&
+    v.txs.length <= 50 && v.txs.every(isTx)
+  );
+}
+
+/** A block cannot be dated before the one it follows, nor far in the future. */
+function checkTime(previous: Block | undefined, block: Block): string | null {
+  if (previous && block.timestamp <= previous.timestamp) return "Dated before the previous block.";
+  if (block.timestamp > Date.now() + MAX_FUTURE_MS) return "Dated in the future.";
+  return null;
+}
+
+// ---------- wallets on disk ----------
+
+function walletStore(dir: string) {
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "wallets.json");
+  const load = (): Record<string, Wallet> =>
+    existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  const save = (wallets: Record<string, Wallet>) =>
+    writeFileSync(file, JSON.stringify(wallets, null, 2), { mode: 0o600 });
+  return { file, load, save };
+}
+
+/** Accepts a wallet name from this computer or a full address. */
+function resolveAddress(dir: string, nameOrAddress: string | undefined): string {
+  if (!nameOrAddress) fail("give a wallet name or an address.");
+  const wallet = walletStore(dir).load()[nameOrAddress];
+  if (wallet) return wallet.address;
+  if (ADDRESS.test(nameOrAddress)) return nameOrAddress;
+  return fail(`"${nameOrAddress}" is neither a wallet on this computer nor an address.`);
+}
+
+// ---------- node ----------
+
+function runNode(o: Options) {
+  const dir = flag(o, "data", "brinkcoin-data");
+  const port = Number(flag(o, "port", "8333"));
+  const peers = (o.flags["peer"] ?? []).flatMap((p) => p.split(",")).map(trimUrl).filter(Boolean);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "chain.json");
+
+  let chain: Block[] = [createGenesis()];
+  let pending: Tx[] = [];
+  if (existsSync(file)) {
+    const saved: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(saved) || !saved.every(isBlock) || validateChain(saved).some((r) => r !== null)) {
+      fail(`the chain saved in ${file} is not valid.`);
+    }
+    chain = saved;
+  }
+  log(`Chain loaded: ${chain.length - 1} mined blocks.`);
+
+  const tip = () => chain[chain.length - 1]!;
+  const save = () => {
+    writeFileSync(`${file}.tmp`, JSON.stringify(chain));
+    renameSync(`${file}.tmp`, file);
+  };
+  const prune = () => {
+    const kept: Tx[] = [];
+    for (const tx of pending) if (checkNewTx(chain, kept, tx) === null) kept.push(tx);
+    pending = kept;
+  };
+  const broadcast = (path: string, body: unknown) => {
+    for (const peer of peers) request(peer + path, body).catch(() => {});
+  };
+
+  /** Returns null when the block was added, "known" when we already have it, or why it is refused. */
+  const acceptBlock = (block: Block): string | null => {
+    if (block.index <= tip().index) {
+      return chain[block.index]?.hash === block.hash ? "known" : "Another block already holds this place.";
+    }
+    const reason = checkBlock(chain, block) ?? checkTime(tip(), block);
+    if (reason) return reason;
+    chain.push(block);
+    prune();
+    save();
+    log(`Block #${block.index} accepted (${block.txs.length - 1} transfers, miner ${block.miner.slice(0, 12)}…)`);
+    return null;
+  };
+
+  const fetchBlocks = async (peer: string, from: number, upTo: number) => {
+    const blocks: Block[] = [];
+    while (from + blocks.length <= upTo) {
+      const page: unknown = await request(`${peer}/chain?from=${from + blocks.length}`);
+      if (!Array.isArray(page) || page.length === 0 || !page.every(isBlock)) break;
+      blocks.push(...page);
+    }
+    return blocks;
+  };
+
+  const syncFrom = async (peer: string) => {
+    const info = await request(`${peer}/info`);
+    if (!isInt(info?.height) || info.height <= tip().index) return;
+    const missing = await fetchBlocks(peer, tip().index + 1, info.height);
+    if (missing.length > 0 && missing.every((block) => acceptBlock(block) === null)) return;
+    if (tip().index >= info.height) return;
+    // The peer is on another branch: take its whole chain if it is valid and longer.
+    const full = await fetchBlocks(peer, 0, info.height);
+    const valid =
+      full.length > chain.length &&
+      validateChain(full).every((r) => r === null) &&
+      full.every((block, i) => i === 0 || checkTime(full[i - 1], block) === null);
+    if (!valid) return;
+    chain = full;
+    prune();
+    save();
+    log(`Chain replaced by the one from ${peer}: ${chain.length - 1} blocks.`);
+  };
+
+  let syncing = false;
+  const syncAll = async () => {
+    if (syncing) return;
+    syncing = true;
+    for (const peer of peers) await syncFrom(peer).catch(() => {});
+    syncing = false;
+  };
+  if (peers.length > 0) {
+    log(`Peers: ${peers.join(", ")}`);
+    void syncAll();
+    setInterval(() => void syncAll(), 5000);
+  }
+
+  const address = (url: URL) => {
+    const value = url.searchParams.get("address") ?? "";
+    if (!ADDRESS.test(value)) throw new Error("invalid address");
+    return value;
+  };
+
+  serve(
+    port,
+    {
+      "GET /info": () => ({
+        coin: COIN,
+        height: tip().index,
+        lastHash: tip().hash,
+        difficulty: nextDifficulty(chain),
+        pending: pending.length,
+        peers,
+      }),
+      "GET /chain": (url) => {
+        const from = Math.max(0, Number(url.searchParams.get("from")) || 0);
+        return chain.slice(from, from + PAGE);
+      },
+      "GET /pending": () => pending,
+      "GET /balance": (url) => {
+        const a = address(url);
+        return {
+          address: a,
+          balance: getBalance(chain, a),
+          spendable: getSpendable(chain, pending, a),
+          nextSeq: getNextSeq(chain, pending, a),
+        };
+      },
+      "GET /history": (url) => txHistory(chain, pending, address(url)).slice(0, 100),
+      "GET /template": (url) => buildCandidate(chain, pending, address(url), Date.now()),
+      "POST /tx": (_url, body) => {
+        if (!isTx(body)) throw new Error("malformed transaction");
+        if (pending.some((tx) => tx.id === body.id)) return { ok: true, known: true };
+        const reason = checkNewTx(chain, pending, body);
+        if (reason) throw new Error(reason);
+        pending.push(body);
+        log(`Transfer received: ${body.amount} ${COIN.symbol} to ${body.to.slice(0, 12)}…`);
+        broadcast("/tx", body);
+        return { ok: true };
+      },
+      "POST /block": (_url, body) => {
+        if (!isBlock(body)) throw new Error("malformed block");
+        const reason = acceptBlock(body);
+        if (reason === "known") return { ok: true, known: true };
+        if (reason) {
+          // A block from further ahead means we are late: catch up with our peers.
+          if (body.index > tip().index + 1) void syncAll();
+          throw new Error(reason);
+        }
+        broadcast("/block", body);
+        return { ok: true, height: tip().index };
+      },
+    },
+    "Node",
+  );
+}
+
+// ---------- wallet ----------
+
+async function runWallet(o: Options) {
+  const dir = flag(o, "data", "brinkcoin-data");
+  const node = trimUrl(flag(o, "node", DEFAULT_NODE));
+  const store = walletStore(dir);
+  const wallets = store.load();
+  const [action, a, b, c, d] = o.args;
+  const need = (name: string | undefined): Wallet =>
+    (name && wallets[name]) || fail(`wallet "${name ?? ""}" not found in ${store.file}.`);
+
+  if (action === "new" || action === "import") {
+    if (!a) fail("give the wallet a name.");
+    if (wallets[a]) fail(`a wallet named "${a}" already exists.`);
+    const wallet = action === "new" ? createWallet(a) : importWallet(a, b ?? "");
+    if (!wallet) fail("this secret key is not valid.");
+    wallets[a] = wallet;
+    store.save(wallets);
+    console.log(`Wallet "${a}" saved in ${store.file}`);
+    console.log(`Address: ${wallet.address}`);
+  } else if (action === "list") {
+    const names = Object.keys(wallets);
+    if (names.length === 0) console.log("No wallet yet. Create one with: wallet new <name>");
+    for (const name of names) {
+      const wallet = need(name);
+      const info = await request(`${node}/balance?address=${wallet.address}`).catch(() => null);
+      console.log(`${name.padEnd(16)} ${wallet.address}  ${info ? `${info.balance} ${COIN.symbol}` : "(node unreachable)"}`);
+    }
+  } else if (action === "show") {
+    const wallet = need(a);
+    console.log(`Address    : ${wallet.address}`);
+    console.log(`Secret key : ${wallet.secretKey}   (never show it to anyone)`);
+  } else if (action === "balance") {
+    const info = await request(`${node}/balance?address=${resolveAddress(dir, a)}`);
+    console.log(`Balance: ${info.balance} ${COIN.symbol} (${info.spendable} available)`);
+  } else if (action === "send") {
+    const wallet = need(a);
+    const to = resolveAddress(dir, b);
+    const amount = Number(c);
+    const fee = Number(d ?? requiredFee(wallet.address, to));
+    const info = await request(`${node}/balance?address=${wallet.address}`);
+    const tx = signTx(wallet, to, amount, fee, info.nextSeq);
+    await request(`${node}/tx`, tx);
+    console.log(`${amount} ${COIN.symbol} (+${fee} fee) signed and sent. It will be confirmed in the next block.`);
+  } else if (action === "history") {
+    const address = resolveAddress(dir, a);
+    const entries: any[] = await request(`${node}/history?address=${address}`);
+    if (entries.length === 0) console.log("No activity.");
+    for (const e of entries) {
+      const other = e.direction === "in" ? (e.tx.from ?? "mining reward") : e.tx.to;
+      const where = e.blockIndex === null ? "waiting" : `block #${e.blockIndex}`;
+      console.log(`${e.direction === "in" ? "+" : "-"}${String(e.tx.amount).padEnd(8)} ${where.padEnd(14)} ${other}`);
+    }
+  } else {
+    fail("unknown wallet command. Start the program without arguments to see the help.");
+  }
+}
+
+// ---------- Brink AI: an assistant paid in BRK ----------
+
+type AiInfo = { price: number; minerPrice: number; minerPay: number; payTo: string; credit: number; maxQuestion: number; cards: number; models: string[] };
+
+const aiInfo = (node: string, address: string): Promise<AiInfo> => request(`${node}/ai/info?address=${address}`);
+
+/** Moves BRK from the wallet to its AI credit: an ordinary transfer to the AI address. */
+async function aiTopUp(node: string, wallet: Wallet, amount: number) {
+  if (!Number.isInteger(amount) || amount <= 0) fail("the amount must be a whole number above zero.");
+  const [info, balance] = await Promise.all([aiInfo(node, wallet.address), request(`${node}/balance?address=${wallet.address}`)]);
+  await request(`${node}/tx`, signTx(wallet, info.payTo, amount, requiredFee(wallet.address, info.payTo), balance.nextSeq));
+  console.log(`${amount} ${COIN.symbol} sent to your AI credit, with no fee. It counts once the next block confirms it, about a minute.`);
+}
+
+/** Asks one question and writes the answer as it comes. Returns the answer. */
+async function aiAnswer(node: string, wallet: Wallet, question: string, via: AiVia = "site", history: readonly AiTurn[] = []) {
+  const signed = signAiRequest(wallet, question, Date.now(), via, history);
+  let reply;
+  if (via === "miners") {
+    console.log("Waiting for a miner's graphics card to answer (up to 3 minutes)...");
+    reply = await askAiMiners(node, signed);
+    console.log(`\nBrink AI (${reply.model ?? "a miner's card"}): ${reply.answer}\n`);
+  } else {
+    process.stdout.write("\nBrink AI: ");
+    reply = await streamAiAnswer(node, signed, (piece) => process.stdout.write(piece));
+    process.stdout.write("\n\n");
+  }
+  console.log(`(${reply.cost} ${COIN.symbol} spent · ${reply.credit} ${COIN.symbol} of AI credit left)`);
+  return reply.answer;
+}
+
+/** After a top-up, waits for the block that turns it into credit. */
+async function aiWaitForCredit(node: string, address: string, needed: number) {
+  console.log("Waiting for the next block to confirm it (a miner must be mining)...");
+  for (let waited = 0; waited < 180_000; waited += 5000) {
+    await sleep(5000);
+    const info = await aiInfo(node, address).catch(() => null);
+    if (info && info.credit >= needed) return true;
+  }
+  console.log("Not confirmed yet. Your credit will count as soon as a block is found: come back in a moment.");
+  return false;
+}
+
+/** The AI screen of the menus: a conversation that remembers what was said, paid answer by answer. */
+async function aiChat(node: string, wallet: Wallet) {
+  let history: AiTurn[] = [];
+  let via: AiVia = "site";
+  console.log(`\nBrink AI · type your question, or one of these words:`);
+  console.log(`  credit = add AI credit   miners = ask the miners' cards   site = ask the site's model`);
+  console.log(`  new = start a new conversation   save = write this conversation to a file   Enter = go back`);
+  for (;;) {
+    const info = await aiInfo(node, wallet.address);
+    const price = via === "miners" ? info.minerPrice : info.price;
+    console.log(
+      `\nAnswers by ${via === "miners" ? `the miners' cards (${info.cards} online)` : "the site's model"} · ${price} ${COIN.symbol} each · your AI credit: ${info.credit} ${COIN.symbol}`,
+    );
+    let typed = info.credit < price ? "credit" : await ask("You: ");
+    if (!typed) return;
+    const word = typed.toLowerCase();
+    if (word === "credit") {
+      typed = await ask(`How many ${COIN.symbol} do you move to your AI credit? (Enter to go back): `);
+      if (!typed) return;
+      await aiTopUp(node, wallet, Number(typed));
+      if (!(await aiWaitForCredit(node, wallet.address, price))) return;
+    } else if (word === "miners") {
+      if (info.cards === 0) console.log("No miner's card is online right now.");
+      else {
+        via = "miners";
+        console.log("The miner who answers reads your question: keep private things for the site's model.");
+      }
+    } else if (word === "site") via = "site";
+    else if (word === "new") {
+      history = [];
+      console.log("New conversation.");
+    } else if (word === "save") {
+      if (history.length === 0) console.log("Nothing to save yet.");
+      else {
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+        const file = join("brinkcoin-data", `brink-ai-${stamp}.txt`);
+        mkdirSync("brinkcoin-data", { recursive: true });
+        writeFileSync(file, history.map((turn) => `${turn.role === "user" ? "You" : "Brink AI"}: ${turn.text}`).join("\n\n") + "\n");
+        console.log(`Conversation written to ${file}`);
+      }
+    } else {
+      try {
+        const answer = await aiAnswer(node, wallet, typed, via, history);
+        history = [...history, { role: "user", text: typed }, { role: "assistant", text: answer }];
+      } catch (error) {
+        console.log(`\n${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+}
+
+async function runAi(o: Options) {
+  const dir = flag(o, "data", "brinkcoin-data");
+  const node = trimUrl(flag(o, "node", DEFAULT_NODE));
+  const [name, action, ...rest] = o.args;
+  const wallet = (name && walletStore(dir).load()[name]) || fail(`wallet "${name ?? ""}" not found.`);
+  if (action === "topup") await aiTopUp(node, wallet, Number(rest[0]));
+  else if (action === "ask") await aiAnswer(node, wallet, rest.join(" "), flag(o, "miners", "") ? "miners" : "site");
+  else {
+    const info = await aiInfo(node, wallet.address);
+    console.log(`One answer costs ${info.price} ${COIN.symbol} (${info.minerPrice} from a miner's card, ${info.cards} online). Your AI credit: ${info.credit} ${COIN.symbol}.`);
+    console.log(`Add credit with: ai ${name} topup <amount>   Ask with: ai ${name} ask "your question" [--miners]`);
+  }
+}
+
+// ---------- lending the graphics card to Brink AI ----------
+
+const OLLAMA_HELP = `No AI model was found on this computer.
+To lend your graphics card you need Ollama, a free program that runs AI models on it:
+  1. Install it from https://ollama.com
+  2. Download a model, for example by typing in a terminal:  ollama pull llama3.2
+  3. Come back here and choose this again.`;
+
+/** The models the local Ollama program can run, or null when it is not there. */
+async function ollamaModels(ollama: string): Promise<string[] | null> {
+  try {
+    const res = await fetch(`${ollama}/api/tags`, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { models?: { name?: string }[] };
+    return (data.models ?? []).map((m) => m.name ?? "").filter((name) => name.length > 0);
+  } catch {
+    return null;
+  }
+}
+
+async function ollamaAnswer(ollama: string, model: string, question: string, history: readonly AiTurn[]): Promise<string> {
+  const res = await fetch(`${ollama}/api/chat`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model,
+      stream: false,
+      messages: [
+        { role: "system", content: `You are Brink AI, the assistant of ${COIN.name} (${COIN.symbol}). Reply in the language of the question, in plain text without Markdown tables or headings. Be direct and complete.` },
+        ...history.map((turn) => ({ role: turn.role, content: turn.text })),
+        { role: "user", content: question },
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error(`the model answered ${res.status}`);
+  const data = (await res.json()) as { message?: { content?: string } };
+  return (data.message?.content ?? "").trim().slice(0, AI_MAX_ANSWER);
+}
+
+/** Answers Brink AI questions with a model running on this computer's graphics card, for BRK. */
+async function runLend(o: Options) {
+  const dir = flag(o, "data", "brinkcoin-data");
+  const node = trimUrl(flag(o, "node", DEFAULT_NODE));
+  const ollama = trimUrl(flag(o, "ollama", "http://127.0.0.1:11434"));
+  const name = o.args[0] ?? flag(o, "wallet", "");
+  const wallet = (name && walletStore(dir).load()[name]) || fail(`wallet "${name}" not found.`);
+  const models = await ollamaModels(ollama);
+  if (!models || models.length === 0) fail(OLLAMA_HELP);
+  const wanted = flag(o, "model", "");
+  const model = wanted || models[0] || "";
+  if (!models.includes(model)) fail(`the model "${model}" is not installed. Installed: ${models.join(", ")}`);
+  log(`Lending this computer's graphics card to Brink AI with the model ${model}.`);
+  log(`Earnings go to ${wallet.address}`);
+  let said = "";
+  let answered = 0;
+  for (;;) {
+    try {
+      const work = await request(`${node}/ai/work`, signAiWork(wallet, Date.now(), "claim", model));
+      const status = `Waiting for questions · ${work.owed} ${COIN.symbol} owed, ${work.paid} ${COIN.symbol} already paid (paid out every ${work.payoutMin} ${COIN.symbol})`;
+      if (!work.job) {
+        if (status !== said) log(status);
+        said = status;
+        await sleep(4000);
+        continue;
+      }
+      log("A question arrived: the card is answering...");
+      const started = Date.now();
+      const answer = await ollamaAnswer(ollama, model, work.job.question, work.job.history ?? []);
+      if (!answer) throw new Error("the model gave an empty answer");
+      const done = await request(`${node}/ai/work`, signAiWork(wallet, Date.now(), "result", model, work.job.id, answer));
+      answered++;
+      log(`Answer ${answered} given in ${((Date.now() - started) / 1000).toFixed(1)} s: +${done.earned} ${COIN.symbol} (${done.owed} ${COIN.symbol} owed, ${done.paid} paid)`);
+      said = "";
+    } catch (error) {
+      log(`Waiting: ${error instanceof Error ? error.message : String(error)}`);
+      said = "";
+      await sleep(8000);
+    }
+  }
+}
+
+// ---------- miner ----------
+
+type Hit = { nonce: number; hash: string };
+
+/** The largest nonce written with 10 digits. */
+const GPU_NONCE_MAX_DIGITS = 9_999_999_999;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 1 234 567 890 becomes "1.23 GH/s". */
+function formatRate(hashesPerSecond: number): string {
+  const units = ["H/s", "kH/s", "MH/s", "GH/s", "TH/s"];
+  let value = Math.max(0, hashesPerSecond);
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit++;
+  }
+  return `${value >= 100 || unit === 0 ? Math.round(value) : value.toFixed(2)} ${units[unit] ?? "H/s"}`;
+}
+
+/** Follows the miner's balance on the node, to show what the session has earned so far. */
+function earningsTracker(node: string, address: string) {
+  let first: number | null = null;
+  let latest: number | null = null;
+  const refresh = () =>
+    request(`${node}/balance?address=${address}`).then(
+      (info) => {
+        if (!isInt(info?.balance)) return;
+        latest = info.balance;
+        first ??= info.balance;
+      },
+      () => {},
+    );
+  void refresh();
+  setInterval(() => void refresh(), 30_000);
+  return () =>
+    latest === null || first === null ? "" : ` · balance ${latest} ${COIN.symbol} (+${Math.max(0, latest - first)} this session)`;
+}
+
+type QueuedShare = { jobId: string; nonce: number; weight: number; tries: number };
+
+/** Sends shares a few at a time and tries again when the pool cannot be reached. */
+function shareSender(pool: string, address: string) {
+  const queue: QueuedShare[] = [];
+  const stats = { accepted: 0, rejected: 0, blocks: 0 };
+  let sending = 0;
+  const pump = () => {
+    while (sending < 3 && queue.length > 0) {
+      const share = queue.shift();
+      if (!share) break;
+      sending++;
+      request(`${pool}/share`, { jobId: share.jobId, address, nonce: share.nonce })
+        .then((r) => {
+          stats.accepted += isInt(r?.weight) && r.weight > 0 ? r.weight : share.weight;
+          if (r?.block) {
+            stats.blocks++;
+            log("That share was a block: the pool is splitting the reward.");
+          }
+        })
+        .catch((error: Error) => {
+          if (error.message.startsWith("cannot reach") && share.tries < 3) queue.push({ ...share, tries: share.tries + 1 });
+          else stats.rejected++;
+        })
+        .finally(() => {
+          sending--;
+          pump();
+        });
+    }
+  };
+  return {
+    stats,
+    send(jobId: string, nonce: number, weight: number) {
+      if (queue.length >= 200) queue.shift();
+      queue.push({ jobId, nonce, weight, tries: 0 });
+      pump();
+    },
+    /** Shares of an older job are worth nothing: no need to send them. */
+    drop(keepJobId: string) {
+      for (let i = queue.length - 1; i >= 0; i--) if (queue[i]?.jobId !== keepJobId) queue.splice(i, 1);
+    },
+  };
+}
+
+/** Mines with the graphics card; every result is checked again on the processor before it is sent. */
+async function mineWithCard(card: GpuMiner, node: string, pool: string | null, address: string) {
+  log(`Graphics card in use: ${card.name}`);
+  const earnings = earningsTracker(node, address);
+  const sender = pool ? shareSender(pool, address) : null;
+  let header: BlockHeader | null = null;
+  let prefix = "";
+  let jobId = "";
+  let bits = 0;
+  let target = 0;
+  let nonce = 0;
+  let lastCheck = 0;
+  let jobAt = 0;
+  // A pool gives each miner its own slice of nonces: the slice comes before the digits tried here.
+  let sliceOffset = 0;
+  let shareWeight = 1;
+  // A pool that lets the miner pick its slices: no request is needed when a slice is used up,
+  // and a fast card asks for harder shares that count for more, instead of flooding the pool.
+  let basePrefix: string | null = null;
+  let maxExtra = 0;
+  let baseShareBits = 0;
+  let pendingSeen = -1;
+  let exhausted = false;
+  let batch = 1 << 18;
+  let hashes = 0;
+  let blocks = 0;
+  let rate = 0;
+  let reportAt = Date.now();
+
+  /** Aims at about one share every five seconds. */
+  const wantedExtra = () => {
+    if (rate <= 0) return 0;
+    const extra = Math.ceil(Math.log2((rate * 5) / 2 ** baseShareBits));
+    return Math.min(maxExtra, Math.max(0, extra));
+  };
+  const takeSlice = () => {
+    if (basePrefix === null) return;
+    const slice = pickSlice(wantedExtra(), Math.random());
+    const terms = shareTerms(sliceBase(slice), bits);
+    prefix = basePrefix + slice;
+    sliceOffset = sliceBase(slice);
+    target = terms.bits;
+    shareWeight = terms.weight;
+    nonce = GPU_NONCE_MIN;
+  };
+
+  /** Asks the pool or the node whether the work changed, and takes the new work when it did. */
+  const refresh = async (now: number) => {
+    if (pool) {
+      const query = exhausted ? "fresh=1" : `have=${encodeURIComponent(jobId)}`;
+      const job = await request(`${pool}/job?address=${address}&${query}`);
+      if (!job.same) {
+        jobId = job.id;
+        bits = job.blockBits;
+        sender?.drop(jobId);
+        if (isStr(job.basePrefix) && job.sliceStep === POOL_SLICE_STEP && isInt(job.baseShareBits)) {
+          basePrefix = job.basePrefix;
+          baseShareBits = job.baseShareBits;
+          maxExtra = isInt(job.maxExtraBits) ? Math.min(job.maxExtraBits, bits - baseShareBits) : 0;
+          takeSlice();
+        } else {
+          basePrefix = null;
+          prefix = job.prefix;
+          target = job.shareBits;
+          shareWeight = 1;
+          sliceOffset = isInt(job.nonceBase) ? job.nonceBase : 0;
+          nonce = GPU_NONCE_MIN;
+        }
+      }
+    } else {
+      const info = await request(`${node}/info`);
+      if (!prefix || exhausted || info.lastHash !== jobId || now - jobAt > 30_000 || info.pending !== pendingSeen) {
+        const next: BlockHeader = await request(`${node}/template?address=${address}`);
+        header = next;
+        jobId = next.prevHash;
+        prefix = headerPrefix(next);
+        bits = target = next.difficulty;
+        nonce = GPU_NONCE_MIN;
+        jobAt = now;
+        pendingSeen = info.pending;
+      }
+    }
+    exhausted = false;
+  };
+  /** A check running in the background: the card keeps hashing meanwhile instead of waiting for the answer. */
+  let checking: Promise<void> | null = null;
+
+  for (;;) {
+    try {
+      const now = Date.now();
+      if (exhausted && prefix) {
+        // The numbers of this job are used up: carry on without asking anyone.
+        if (pool && basePrefix !== null) {
+          takeSlice();
+          exhausted = false;
+        } else if (!pool && header) {
+          header = { ...header, timestamp: Math.max(Date.now(), header.timestamp + 1) };
+          prefix = headerPrefix(header);
+          nonce = GPU_NONCE_MIN;
+          exhausted = false;
+        }
+      }
+      if (!prefix || exhausted) {
+        // No work to do: wait for it.
+        if (checking) await checking;
+        if (!prefix || exhausted) {
+          lastCheck = now;
+          await refresh(now);
+        }
+      } else if (now - lastCheck > pollMs(pool ?? node) && !checking) {
+        lastCheck = now;
+        checking = refresh(now)
+          .catch((error: unknown) => log(`Waiting: ${error instanceof Error ? error.message : "error"}`))
+          .finally(() => (checking = null));
+      }
+
+      // Large enough to keep the card busy, small enough that every result fits in its answer.
+      const want = Math.min(batch, GPU_MAX_BATCH, Math.max(4096, 2 ** Math.min(target + 5, 31)));
+      if (nonce + want + 256 > GPU_NONCE_MAX) {
+        exhausted = true;
+        continue;
+      }
+      const began = Date.now();
+      const worked = prefix;
+      const result = await card.search(prefix, nonce, want, target);
+      const took = Date.now() - began;
+      if (took < 80 && batch < GPU_MAX_BATCH) batch *= 2;
+      else if (took > 300 && batch > 4096) batch /= 2;
+      hashes += result.searched;
+      if (took > 0) {
+        const current = (result.searched / took) * 1000;
+        rate = rate === 0 ? current : rate * 0.8 + current * 0.2;
+      }
+      // The work changed while the card was busy: these results belong to the old work.
+      if (prefix !== worked) continue;
+      nonce += result.searched;
+
+      for (const candidate of result.hits) {
+        const hit = mineChunk(prefix, candidate, 1, target);
+        if (!hit) continue;
+        if (sender) sender.send(jobId, sliceOffset + hit.nonce, shareWeight);
+        else if (header) {
+          const mined = header;
+          try {
+            await request(`${node}/block`, { ...mined, ...hit });
+            blocks++;
+            log(`Block #${mined.index} found and accepted. Reward: ${mined.txs[0]?.amount ?? 0} ${COIN.symbol}`);
+          } catch (error) {
+            log(`Block #${mined.index} refused: ${error instanceof Error ? error.message : ""}`);
+          }
+          prefix = "";
+          break;
+        }
+      }
+
+      if (Date.now() - reportAt > 10_000) {
+        const speed = formatRate((hashes / (Date.now() - reportAt)) * 1000);
+        const work = sender
+          ? `shares ${sender.stats.accepted} accepted, ${sender.stats.rejected} refused · ${sender.stats.blocks} blocks for the pool`
+          : `${blocks} blocks found`;
+        log(`${speed} · difficulty ${bits} bits · ${work}${earnings()}`);
+        hashes = 0;
+        reportAt = Date.now();
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    } catch (error) {
+      log(`Waiting: ${error instanceof Error ? error.message : "error"}`);
+      prefix = "";
+      await sleep(2000);
+    }
+  }
+}
+
+async function runMiner(o: Options) {
+  const dir = flag(o, "data", "brinkcoin-data");
+  const node = trimUrl(flag(o, "node", DEFAULT_NODE));
+  // A bare --pool means the online pool hosted by the Brinkcoin site.
+  const poolFlag = o.flags["pool"]?.at(-1);
+  const pool = poolFlag ? trimUrl(poolFlag === "true" ? `${node}/pool` : poolFlag) : null;
+  const address = resolveAddress(dir, o.flags["wallet"]?.at(-1));
+  keepChainCopy(dir, node);
+  if (!o.flags["cpu"]) {
+    const card = await createGpuMiner();
+    if (card) {
+      log(`Mining ${pool ? `in the pool ${pool}` : `solo on ${node}`} with the graphics card.`);
+      log(`Earnings go to ${address}`);
+      return mineWithCard(card, node, pool, address);
+    }
+    log("No graphics card available: mining with the processor.");
+  }
+  const threads = Math.max(1, Number(flag(o, "threads", String(Math.max(1, availableParallelism() - 1)))) || 1);
+
+  let workers: Worker[] = [];
+  let hashes = 0;
+  let found = 0;
+  let onHit: (hit: Hit) => void = () => {};
+
+  const stop = () => {
+    for (const worker of workers) void worker.terminate();
+    workers = [];
+  };
+  const start = (prefix: string, bits: number, base: number, handler: (hit: Hit) => void, step = 1e9) => {
+    stop();
+    onHit = handler;
+    for (let i = 0; i < threads; i++) {
+      const worker = new Worker(fileURLToPath(import.meta.url), {
+        workerData: { prefix, bits, start: base + i * step },
+      });
+      worker.on("message", (m: { hashes?: number; hit?: Hit }) => {
+        if (m.hashes) hashes += m.hashes;
+        if (m.hit && workers.includes(worker)) onHit(m.hit);
+      });
+      worker.on("error", (error) => log(`A mining thread failed: ${error.message}`));
+      workers.push(worker);
+    }
+  };
+
+  log(`Mining ${pool ? `in the pool ${pool}` : `solo on ${node}`} with ${threads} processor thread(s).`);
+  log(`Earnings go to ${address}`);
+
+  let jobId = "";
+  let jobAt = 0;
+  let pendingSeen = -1;
+  let busy = false;
+
+  const refreshSolo = async () => {
+    const info = await request(`${node}/info`);
+    const stale = Date.now() - jobAt > 30_000 || info.pending !== pendingSeen;
+    if (info.lastHash === jobId && !stale && workers.length > 0) return;
+    const header: BlockHeader = await request(`${node}/template?address=${address}`);
+    jobId = header.prevHash;
+    jobAt = Date.now();
+    pendingSeen = info.pending;
+    start(headerPrefix(header), header.difficulty, 0, (hit) => {
+      stop();
+      request(`${node}/block`, { ...header, ...hit })
+        .then(() => {
+          found++;
+          log(`Block #${header.index} found and accepted. Reward: ${header.txs[0]?.amount ?? 0} ${COIN.symbol}`);
+        })
+        .catch((error: Error) => log(`Block #${header.index} refused: ${error.message}`));
+    });
+  };
+
+  const refreshPool = async () => {
+    const job = await request(`${pool}/job?address=${address}&have=${encodeURIComponent(jobId)}`);
+    if (job.same && workers.length > 0) return;
+    jobId = job.id;
+    // A pool that hands out slices expects exactly 10 digits after the slice number.
+    const sliced = isInt(job.nonceBase) && job.nonceBase > 0;
+    const base: number = sliced ? job.nonceBase : 0;
+    const step = sliced ? Math.floor((GPU_NONCE_MAX_DIGITS - GPU_NONCE_MIN) / threads) : 1e9;
+    start(
+      job.prefix,
+      job.shareBits,
+      sliced ? GPU_NONCE_MIN : job.nonceStart,
+      (hit) => {
+        const sentFor = jobId;
+        request(`${pool}/share`, { jobId: sentFor, address, nonce: base + hit.nonce })
+          .then((r) => {
+            found++;
+            if (r.block) log("That share was a block: the pool is splitting the reward.");
+          })
+          .catch(() => {});
+      },
+      step,
+    );
+  };
+
+  setInterval(() => {
+    if (busy) return;
+    busy = true;
+    (pool ? refreshPool() : refreshSolo())
+      .catch((error: Error) => {
+        stop();
+        log(`Waiting: ${error.message}`);
+      })
+      .finally(() => (busy = false));
+  }, pollMs(pool ?? node));
+
+  const earnings = earningsTracker(node, address);
+  setInterval(() => {
+    log(`${formatRate(hashes / 10)} · ${found} ${pool ? "shares accepted" : "blocks found"}${earnings()}`);
+    hashes = 0;
+  }, 10_000);
+}
+
+function workerLoop() {
+  const { prefix, bits, start } = workerData as { prefix: string; bits: number; start: number };
+  const BATCH = 20_000;
+  let nonce = start;
+  const loop = () => {
+    const end = nonce + BATCH;
+    while (nonce < end) {
+      const hit = mineChunk(prefix, nonce, end - nonce, bits);
+      if (!hit) break;
+      parentPort?.postMessage({ hit });
+      nonce = hit.nonce + 1;
+    }
+    nonce = end;
+    parentPort?.postMessage({ hashes: BATCH });
+    setImmediate(loop);
+  };
+  loop();
+}
+
+// ---------- pool ----------
+
+type Job = { id: string; header: BlockHeader; prefix: string; seen: Set<number>; handed: number; at: number };
+type Round = { blockIndex: number; reward: number; kept: number; payouts: Payout[] };
+
+function runPool(o: Options) {
+  const dir = flag(o, "data", "brinkcoin-data");
+  const node = trimUrl(flag(o, "node", DEFAULT_NODE));
+  const port = Number(flag(o, "port", "8444"));
+  const feePct = Math.min(50, Math.max(0, Math.round(Number(flag(o, "fee", "2"))) || 0));
+  const store = walletStore(dir);
+  const wallets = store.load();
+  const wallet = (wallets["pool"] ??= createWallet("pool"));
+  store.save(wallets);
+
+  // Every job handed out for the block being searched; fast cards ask for fresh ones.
+  const jobs = new Map<string, Job>();
+  let current: Job | null = null;
+  let shares: Record<string, number> = {};
+  const rounds: Round[] = [];
+  log(`Pool wallet: ${wallet.address} · fee ${feePct}%`);
+
+  const newJob = async (): Promise<Job> => {
+    const header: BlockHeader = await request(`${node}/template?address=${wallet.address}`);
+    if (current && current.header.prevHash !== header.prevHash) jobs.clear();
+    const job: Job = { id: `${header.index}-${header.timestamp}`, header, prefix: headerPrefix(header), seen: new Set(), handed: 0, at: Date.now() };
+    const oldest = jobs.keys().next().value;
+    if (jobs.size >= 200 && oldest !== undefined) jobs.delete(oldest);
+    jobs.set(job.id, job);
+    return job;
+  };
+  const refresh = async () => {
+    const info = await request(`${node}/info`);
+    if (current && current.header.prevHash === info.lastHash && Date.now() - current.at < 20_000) return;
+    current = await newJob();
+  };
+  let busy = false;
+  setInterval(() => {
+    if (busy) return;
+    busy = true;
+    refresh()
+      .catch((error: Error) => log(`Node unreachable: ${error.message}`))
+      .finally(() => (busy = false));
+  }, pollMs(node));
+
+  // Payments wait in a file until the node has accepted them, so none is lost when the node
+  // refuses one for now (it accepts a limited number of waiting transfers per address).
+  type Due = Payout & { tx?: Tx };
+  const dueFile = join(dir, "pool-payouts.json");
+  let due: Due[] = existsSync(dueFile) ? JSON.parse(readFileSync(dueFile, "utf8")) : [];
+  // What each miner has earned and not been sent yet: paid in one transfer from POOL_PAYOUT_MIN.
+  const owedFile = join(dir, "pool-owed.json");
+  let owed: Record<string, Payout> = existsSync(owedFile) ? JSON.parse(readFileSync(owedFile, "utf8")) : {};
+  const saveDue = () => writeFileSync(dueFile, JSON.stringify(due));
+  let paying = false;
+  const payDue = async () => {
+    if (paying || due.length === 0) return;
+    paying = true;
+    try {
+      while (due.length > 0) {
+        const next = due[0]!;
+        if (!next.tx) {
+          const info = await request(`${node}/balance?address=${wallet.address}`);
+          next.tx = signTx(wallet, next.address, next.amount, TX_FEE, info.nextSeq);
+          saveDue();
+        }
+        try {
+          await request(`${node}/tx`, next.tx);
+        } catch (error) {
+          // A signed payment whose turn has passed was already confirmed in a block.
+          if (!(error instanceof Error) || error.message !== "Wrong sequence number.") throw error;
+        }
+        due.shift();
+        saveDue();
+        log(`Payout: ${next.amount} ${COIN.symbol} to ${next.address.slice(0, 12)}… (${next.shares} shares)`);
+      }
+    } catch (error) {
+      log(`${due.length} payout(s) waiting: ${error instanceof Error ? error.message : "error"}`);
+    } finally {
+      paying = false;
+    }
+  };
+  setInterval(() => void payDue(), 15_000);
+
+  const payRound = async (block: Block) => {
+    const reward = block.txs[0]?.amount ?? 0;
+    const { payouts, kept } = computePayouts(reward, shares, feePct);
+    shares = {};
+    rounds.unshift({ blockIndex: block.index, reward, kept, payouts });
+    rounds.length = Math.min(rounds.length, 50);
+    const settled = settleOwed(owed, payouts, TX_FEE, POOL_PAYOUT_MIN);
+    owed = settled.owed;
+    due.push(...settled.due);
+    saveDue();
+    writeFileSync(owedFile, JSON.stringify(owed));
+    log(`Block #${block.index}: ${reward} ${COIN.symbol} shared, ${kept} kept by the pool.`);
+    await payDue();
+  };
+
+  const minerAddress = (value: unknown) => {
+    if (typeof value !== "string" || !ADDRESS.test(value)) throw new Error("invalid address");
+    if (value === wallet.address) throw new Error("the pool's own wallet cannot mine in the pool");
+    return value;
+  };
+  const live = (job: Job | undefined): job is Job =>
+    !!job && !!current && job.header.prevHash === current.header.prevHash;
+
+  serve(
+    port,
+    {
+      "GET /job": async (url) => {
+        minerAddress(url.searchParams.get("address"));
+        if (!current) throw new Error("the pool is waiting for the node");
+        let job = current;
+        if (url.searchParams.get("fresh")) job = await newJob();
+        else if (live(jobs.get(url.searchParams.get("have") ?? ""))) return { same: true };
+        const bits = job.header.difficulty;
+        return { id: job.id, prefix: job.prefix, blockBits: bits, shareBits: shareDifficulty(bits), nonceStart: job.handed++ * 1e11 };
+      },
+      "POST /share": async (_url, body: any) => {
+        const address = minerAddress(body?.address);
+        const job = jobs.get(typeof body?.jobId === "string" ? body.jobId : "");
+        if (!live(job)) throw new Error("stale job");
+        if (!isInt(body?.nonce)) throw new Error("malformed share");
+        if (job.seen.has(body.nonce)) throw new Error("share already counted");
+        const hash = hashBlock(job.header, body.nonce);
+        const bits = job.header.difficulty;
+        if (!meetsDifficulty(hash, shareDifficulty(bits))) throw new Error("share below the pool's difficulty");
+        job.seen.add(body.nonce);
+        shares[address] = (shares[address] ?? 0) + 1;
+        if (!meetsDifficulty(hash, bits)) return { ok: true, block: false };
+        const block: Block = { ...job.header, nonce: body.nonce, hash };
+        jobs.clear();
+        current = null;
+        try {
+          await request(`${node}/block`, block);
+        } catch (error) {
+          log(`Block refused by the node: ${error instanceof Error ? error.message : ""}`);
+          return { ok: true, block: false };
+        }
+        await payRound(block).catch((error: Error) => log(`Payout failed: ${error.message}`));
+        return { ok: true, block: true };
+      },
+      "GET /stats": () => ({ address: wallet.address, feePct, shares, rounds }),
+    },
+    "Pool",
+  );
+}
+
+// ---------- entry ----------
+
+const HELP = `Brinkcoin (${COIN.symbol}) — node, wallet, miner and pool
+
+  brinkcoin node   [--port 8333] [--peer http://address:8333] [--data folder]
+  brinkcoin wallet new <name>
+  brinkcoin wallet list
+  brinkcoin wallet show <name>
+  brinkcoin wallet import <name> <secret key>
+  brinkcoin wallet balance <name or address>
+  brinkcoin wallet history <name or address>
+  brinkcoin wallet send <name> <name or address> <amount> [fee]
+  brinkcoin mine   --wallet <name or address> --pool          (the online Brinkcoin pool)
+  brinkcoin mine   --wallet <name or address>                 (solo)
+  brinkcoin mine   --wallet <name or address> --pool http://address:8444
+  brinkcoin mine   --wallet <name or address> --cpu [--threads 4]
+  brinkcoin pool   [--port 8444] [--fee 2] [--node url]
+  brinkcoin wallet-app [--text]                               (the wallet, in a window; --text for the text menu)
+  brinkcoin ai <name>                                         (your AI credit)
+  brinkcoin ai <name> topup <amount>                          (move BRK to your AI credit)
+  brinkcoin ai <name> ask "your question" [--miners]          (one answer from Brink AI)
+  brinkcoin lend <name> [--model name] [--ollama url]         (lend your graphics card to Brink AI, earn BRK)
+  brinkcoin rpc    [--port 8332] [--bind 127.0.0.1] [--rpcuser name --rpcpassword secret]
+                                                              (connection for exchanges, Bitcoin-style commands)
+
+Mining uses the graphics card (Nvidia, AMD or Intel) when there is one,
+otherwise the processor. Add --cpu to force the processor.
+
+Without --node, the programs talk to the online node of the Brinkcoin site.
+Wallets are kept in the brinkcoin-data folder (or --data folder).`;
+
+// One reader for the whole life of the program. Opening and closing a reader for every question
+// made the keyboard stop answering after a few of them, on Windows above all.
+let lineReader: ReturnType<typeof createInterface> | null = null;
+async function ask(question: string): Promise<string> {
+  if (!lineReader) {
+    const reader = createInterface({ input: process.stdin, output: process.stdout });
+    reader.on("close", () => {
+      if (lineReader === reader) lineReader = null;
+    });
+    lineReader = reader;
+  }
+  return (await lineReader.question(question)).trim();
+}
+
+const MENU = `
+==============================================
+  BRINKCOIN (${COIN.symbol}) — what do you want to do?
+==============================================
+  1. Mine in the Brinkcoin pool (steady, shared rewards)
+  2. Mine solo (the whole block reward, when you find one)
+  3. See my wallets and balances
+  4. Create a new wallet
+  5. Send ${COIN.symbol}
+  6. See my activity
+  7. Show my address and secret key
+  8. Open my own pool
+  9. See all commands
+  A. Ask Brink AI (paid in ${COIN.symbol})
+  G. Lend my graphics card to Brink AI (earn ${COIN.symbol})
+  0. Quit
+`;
+
+/** Shown when the program is opened without a command, for example by a double-click. */
+async function runMenu() {
+  inMenu = true;
+  const dir = "brinkcoin-data";
+  const wallet = (action: string, ...args: string[]) => runWallet({ args: [action, ...args], flags: {} });
+  /** The wallet to use: the only one, a new one named "main", or the one the user names. */
+  const pick = async (): Promise<string> => {
+    const store = walletStore(dir);
+    const names = Object.keys(store.load()).filter((name) => name !== "pool");
+    if (names.length === 0) {
+      console.log(`You have no wallet yet: creating one, named "main".`);
+      await wallet("new", "main");
+      console.log(`Keep a copy of the ${dir} folder: without it, your coins are lost.`);
+      return "main";
+    }
+    if (names.length === 1) return names[0] ?? "main";
+    return (await ask(`Which wallet? (${names.join(", ")}): `)) || (names[0] ?? "main");
+  };
+  const copy = keepChainCopy(dir, DEFAULT_NODE);
+  for (;;) {
+    console.log(MENU);
+    console.log(
+      copy.tip().index > 0
+        ? `  Blockchain on this computer: block ${copy.tip().index}, kept in sync while the program is open.\n`
+        : "  Blockchain on this computer: syncing in the background.\n",
+    );
+    const choice = await ask("Type a number, then Enter: ");
+    try {
+      if (choice === "0") return;
+      else if (choice === "1" || choice === "2") {
+        const name = await pick();
+        console.log("To stop mining, close this window.");
+        await runMiner({ args: [], flags: choice === "1" ? { wallet: [name], pool: ["true"] } : { wallet: [name] } });
+        // Mining goes on in the background: the menu must not come back over its messages.
+        await new Promise(() => {});
+      } else if (choice === "3") await wallet("list");
+      else if (choice === "4") await wallet("new", await ask("Name of the new wallet: "));
+      else if (choice === "5") {
+        const from = await pick();
+        const to = await ask("Recipient address (it starts with BRK): ");
+        const amount = await ask(`Amount in ${COIN.symbol}: `);
+        if (!(Number(amount) > 0)) fail("the amount must be a number above zero.");
+        await wallet("send", from, to, amount);
+      } else if (choice === "6") await wallet("history", await pick());
+      else if (choice === "7") await wallet("show", await pick());
+      else if (choice === "8") {
+        console.log("To stop the pool, close this window.");
+        runPool({ args: [], flags: {} });
+        await new Promise(() => {});
+      } else if (choice === "9") console.log(HELP);
+      else if (/^a$/i.test(choice)) {
+        const name = await pick();
+        const chosen = walletStore(dir).load()[name] ?? fail("wallet not found.");
+        await aiChat(DEFAULT_NODE, chosen);
+        continue;
+      } else if (/^g$/i.test(choice)) {
+        const name = await pick();
+        console.log("To stop lending your card, close this window.");
+        await runLend({ args: [name], flags: {} });
+      }
+      else console.log("Not understood: type one of the numbers in the menu.");
+    } catch (error) {
+      console.log(`\nError: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    await ask("\nPress Enter to go back to the menu...");
+  }
+}
+
+// ---------- a verified copy of the chain on this computer ----------
+
+/** After this long without a sign of life, another program may take over the syncing. */
+const LOCK_STALE_MS = 25_000;
+
+/**
+ * Keeps a copy of the blockchain in the data folder, one block per line in chain.jsonl.
+ * The copy stays on disk between two launches: only the blocks that are missing are downloaded,
+ * each one checked before it is kept. When several Brinkcoin programs are open on this computer,
+ * one of them downloads and the others read the same file.
+ */
+function openChainCopy(dir: string, node: string, quiet = false) {
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "chain.jsonl");
+  const lockFile = join(dir, "chain.lock");
+  const oldFile = join(dir, "wallet-chain.json");
+  const say = (text: string) => {
+    if (!quiet) console.log(text);
+  };
+  let chain: Block[] = [createGenesis()];
+  /** How many bytes of the file are already in memory. */
+  let offset = 0;
+  const tip = () => chain[chain.length - 1]!;
+  const line = (block: Block) => `${JSON.stringify(block)}\n`;
+  /** A block already verified when it was saved: only its place and its own hash are checked again. */
+  const linked = (block: Block) =>
+    block.index === tip().index + 1 && block.prevHash === tip().hash && block.hash === hashBlock(block, block.nonce);
+
+  /** Writes the whole copy again; only needed when blocks had to be dropped. */
+  const rewrite = () => {
+    const text = chain.slice(1).map(line).join("");
+    writeFileSync(`${file}.tmp`, text);
+    renameSync(`${file}.tmp`, file);
+    offset = Buffer.byteLength(text);
+  };
+  /** Reads the blocks added to the file since last time. False when the file does not continue this copy. */
+  const readNew = (): boolean => {
+    if (!existsSync(file)) return offset === 0;
+    const size = statSync(file).size;
+    if (size < offset) return false;
+    if (size === offset) return true;
+    const buffer = Buffer.alloc(size - offset);
+    const fd = openSync(file, "r");
+    try {
+      readSync(fd, buffer, 0, buffer.length, offset);
+    } finally {
+      closeSync(fd);
+    }
+    const text = buffer.toString("utf8");
+    const end = text.lastIndexOf("\n");
+    if (end < 0) return true;
+    for (const row of text.slice(0, end).split("\n")) {
+      let block: unknown;
+      try {
+        block = JSON.parse(row);
+      } catch {
+        return false;
+      }
+      if (!isBlock(block) || !linked(block)) return false;
+      chain.push(block);
+      offset += Buffer.byteLength(row) + 1;
+    }
+    return true;
+  };
+  const reload = () => {
+    chain = [createGenesis()];
+    offset = 0;
+    return readNew();
+  };
+
+  // Only one program writes the file at a time; it leaves a dated note the others can read.
+  let holder = false;
+  /** True only when the system says for sure that the program that left the note is closed. */
+  const gone = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (error) {
+      return (error as { code?: string } | null)?.code === "ESRCH";
+    }
+  };
+  const hold = (): boolean => {
+    const stamp = `${process.pid} ${Date.now()}`;
+    const owner = () => {
+      try {
+        const [pid, at] = readFileSync(lockFile, "utf8").split(" ");
+        return { pid: Number(pid), at: Number(at) };
+      } catch {
+        return null;
+      }
+    };
+    try {
+      if (holder) {
+        // Someone took over while this program was asleep: let them carry on.
+        if (owner()?.pid === process.pid) writeFileSync(lockFile, stamp);
+        else holder = false;
+        return holder;
+      }
+      try {
+        writeFileSync(lockFile, stamp, { flag: "wx" });
+        holder = true;
+      } catch {
+        const current = owner();
+        if (!current || current.pid === process.pid || !(Date.now() - current.at < LOCK_STALE_MS) || gone(current.pid)) {
+          writeFileSync(lockFile, stamp);
+          holder = owner()?.pid === process.pid;
+        }
+      }
+    } catch {
+      holder = false;
+    }
+    return holder;
+  };
+  process.on("exit", () => {
+    try {
+      if (holder && existsSync(lockFile)) unlinkSync(lockFile);
+    } catch {
+      // The note goes stale by itself.
+    }
+  });
+
+  // The copy saved by an earlier version of the program is carried over once.
+  if (!existsSync(file) && existsSync(oldFile)) {
+    try {
+      const saved: unknown = JSON.parse(readFileSync(oldFile, "utf8"));
+      if (Array.isArray(saved)) {
+        for (const block of saved.slice(1)) {
+          if (!isBlock(block) || !linked(block)) break;
+          chain.push(block);
+        }
+      }
+      rewrite();
+      unlinkSync(oldFile);
+    } catch {
+      chain = [createGenesis()];
+    }
+  } else if (!readNew()) {
+    say("The end of the blockchain copy on this computer cannot be read: only that part will be downloaded again.");
+  }
+  if (tip().index > 0) say(`Blockchain copy found on this computer: ${tip().index} blocks. Fetching only what is new.`);
+
+  let synced = false;
+  let running: Promise<boolean> | null = null;
+
+  /** Downloads the blocks this computer does not have yet and checks each one before keeping it. */
+  const run = async (silent: boolean): Promise<boolean> => {
+    const tell = (text: string) => {
+      if (!silent) say(text);
+    };
+    const before = tip().index;
+    try {
+      if (!hold()) {
+        // Another Brinkcoin program on this computer is syncing: read what it saved.
+        if (!readNew()) reload();
+        synced = true;
+        tell(`Blockchain up to date: ${tip().index} blocks (kept in sync by the other Brinkcoin program that is open).`);
+        return synced;
+      }
+      // Whatever is in the file after the last good block is cut off before anything is added.
+      readNew();
+      if (existsSync(file) && statSync(file).size !== offset) truncateSync(file, offset);
+      synced = false;
+      const info = await request(`${node}/info`);
+      if (!isInt(info?.height) || !isStr(info?.lastHash)) throw new Error("unreadable answer from the node");
+      let back = 20;
+      /** The node no longer has our last blocks: step back, a little at first, and download from there. */
+      const rewind = (count: number) => {
+        chain.length = Math.max(1, chain.length - count);
+        rewrite();
+        tell("The node's chain differs from this copy: replacing the last blocks.");
+      };
+      if (info.height < tip().index) rewind(tip().index - info.height);
+      let added = 0;
+      while (tip().index < info.height || (tip().index === info.height && info.lastHash !== tip().hash)) {
+        if (tip().index >= info.height) {
+          rewind(back);
+          back *= 4;
+          continue;
+        }
+        const page: unknown = await request(`${node}/chain?from=${tip().index + 1}`);
+        if (!Array.isArray(page) || page.length === 0 || !page.every(isBlock)) throw new Error("unreadable blocks");
+        let fresh = "";
+        for (const block of page) {
+          const reason = checkBlock(chain, block) ?? checkTime(tip(), block);
+          if (reason) {
+            const fork = block === page[0] && chain.length > 1 && block.index === tip().index + 1 && block.prevHash !== tip().hash;
+            if (!fork) throw new Error(`block #${block.index} refused (${reason})`);
+            rewind(back);
+            back *= 4;
+            break;
+          }
+          chain.push(block);
+          fresh += line(block);
+          added++;
+        }
+        if (fresh) {
+          appendFileSync(file, fresh);
+          offset += Buffer.byteLength(fresh);
+        }
+        hold();
+        if (!silent && !quiet) process.stdout.write(`\rSyncing: block ${tip().index} of ${info.height}   `);
+      }
+      if (added > 0 && !silent && !quiet) process.stdout.write("\n");
+      synced = true;
+      const gained = tip().index - before;
+      tell(`Blockchain up to date: ${tip().index} blocks verified${gained > 0 ? ` (${gained} new)` : ""}.`);
+    } catch (error) {
+      synced = false;
+      tell(`\nCould not sync: ${error instanceof Error ? error.message : String(error)}`);
+      tell(`Keeping the copy on this computer (${tip().index} blocks).`);
+    }
+    return synced;
+  };
+  const sync = (silent = false): Promise<boolean> => {
+    running ??= run(silent).finally(() => (running = null));
+    return running;
+  };
+  /** Keeps syncing for as long as the program is open. */
+  const keep = (everyMs: number, after?: () => void) => {
+    const timer = setInterval(() => void sync(true).then(after), everyMs);
+    timer.unref?.();
+  };
+  const waiting = async (): Promise<Tx[]> => {
+    const list: unknown = await request(`${node}/pending`).catch(() => []);
+    return Array.isArray(list) ? list.filter(isTx) : [];
+  };
+  return { chain: () => chain, tip, sync, keep, waiting, isSynced: () => synced };
+}
+
+/** How often an open program looks for new blocks. */
+const SYNC_EVERY_MS = 10_000;
+let background: ReturnType<typeof openChainCopy> | null = null;
+/** The miner keeps the copy of the chain up to date too, quietly, while it is open. */
+function keepChainCopy(dir: string, node: string) {
+  if (background) return background;
+  background = openChainCopy(dir, node, true);
+  void background.sync(true);
+  background.keep(SYNC_EVERY_MS);
+  return background;
+}
+
+// ---------- wallet program: keeps its own verified copy of the chain ----------
+
+const WALLET_MENU = `
+==============================================
+  BRINKCOIN WALLET (${COIN.symbol})
+==============================================
+  1. Receive ${COIN.symbol} (show my address)
+  2. Send ${COIN.symbol}
+  3. See my balance
+  4. See my activity
+  5. Sync the blockchain now
+  6. Switch wallet, create or import one
+  7. Show my secret key
+  8. Contacts (save addresses under a name)
+  9. Back up my wallets to a file
+  A. Ask Brink AI (paid in ${COIN.symbol})
+  E. Export my activity to a file (opens in Excel)
+  N. See the network (block, difficulty, reward, speed)
+  0. Quit
+`;
+
+function contactStore(dir: string) {
+  const file = join(dir, "contacts.json");
+  const load = (): Record<string, string> => {
+    try {
+      const saved: unknown = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+      return saved && typeof saved === "object" ? (saved as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  };
+  return { load, save: (contacts: Record<string, string>) => writeFileSync(file, JSON.stringify(contacts, null, 2)) };
+}
+
+async function runWalletApp(o: Options) {
+  inMenu = true;
+  const dir = flag(o, "data", "brinkcoin-data");
+  const node = trimUrl(flag(o, "node", DEFAULT_NODE));
+  const store = walletStore(dir);
+  const contacts = contactStore(dir);
+  const copy = openChainCopy(dir, node);
+  const { tip, sync, waiting } = copy;
+
+  let name = Object.keys(store.load()).find((n) => n !== "pool");
+  if (!name) {
+    name = "main";
+    const wallets = store.load();
+    wallets[name] = createWallet(name);
+    store.save(wallets);
+    console.log(`Your wallet "${name}" was just created in ${store.file}`);
+    console.log(`Keep a copy of the ${dir} folder: without it, your coins are lost.`);
+  }
+  const mine = (): Wallet => store.load()[name ?? ""] ?? fail("wallet not found.");
+  /** A contact's name, a wallet on this computer or a full address. */
+  const recipient = (text: string): string => contacts.load()[text] ?? resolveAddress(dir, text);
+  const label = (address: string): string => {
+    const known = Object.entries(contacts.load()).find(([, a]) => a === address);
+    return known ? `${known[0]} (${address})` : address;
+  };
+
+  await sync();
+  // Keeps the copy fresh in the background and says so when coins arrive.
+  let seenBalance = getBalance(copy.chain(), mine().address);
+  let news = "";
+  copy.keep(SYNC_EVERY_MS, () => {
+    const now = getBalance(copy.chain(), mine().address);
+    if (now > seenBalance) news = `You received ${now - seenBalance} ${COIN.symbol} since you last looked.`;
+    if (now < seenBalance) news = "";
+    seenBalance = now;
+  });
+
+  for (;;) {
+    console.log(WALLET_MENU);
+    const balanceNow = getBalance(copy.chain(), mine().address);
+    console.log(`  Wallet: ${name} · ${balanceNow} ${COIN.symbol} · ${copy.isSynced() ? `in sync, block ${tip().index}` : `block ${tip().index}, node not reachable right now`}`);
+    if (news) console.log(`  ${news}`);
+    news = "";
+    seenBalance = balanceNow;
+    console.log("");
+    const choice = await ask("Type a number, then Enter: ");
+    try {
+      const wallet = mine();
+      const chain = copy.chain();
+      if (choice === "0") return;
+      else if (choice === "1") {
+        console.log(`\nYour address: ${wallet.address}`);
+        console.log("Give this address to whoever is sending you coins. They arrive in the next block, about a minute after they are sent.");
+      } else if (choice === "2") {
+        if (!(await sync())) fail("the node must be reachable to send.");
+        const pending = await waiting();
+        const spendable = getSpendable(copy.chain(), pending, wallet.address);
+        console.log(`A transfer costs ${TX_FEE} ${COIN.symbol}, paid to the miner. Adding AI credit (A in the menu) is free.`);
+        const names = Object.keys(contacts.load());
+        if (names.length > 0) console.log(`Your contacts: ${names.join(", ")}`);
+        const to = recipient(await ask("Recipient (a contact's name or an address starting with BRK): "));
+        const fee = requiredFee(wallet.address, to);
+        const most = Math.max(0, spendable - fee);
+        console.log(`You can send up to ${most} ${COIN.symbol}${fee > 0 ? ` (+${fee} ${COIN.symbol} fee)` : " (no fee to Brink AI)"}.`);
+        const typed = await ask(`Amount in ${COIN.symbol} (or "all"): `);
+        const amount = /^all$/i.test(typed) ? most : Number(typed);
+        const tx = signTx(wallet, to, amount, fee, getNextSeq(copy.chain(), pending, wallet.address));
+        const reason = checkNewTx(copy.chain(), pending, tx);
+        if (reason) fail(reason);
+        const sure = await ask(`Send ${amount} ${COIN.symbol} to ${label(to)}${fee > 0 ? `, plus ${fee} ${COIN.symbol} fee` : ""}? (yes / no): `);
+        if (!/^y(es)?$/i.test(sure)) console.log("Transfer cancelled.");
+        else {
+          await request(`${node}/tx`, tx);
+          console.log("Transfer signed and sent. It will be confirmed in the next block.");
+          console.log(`Transfer number: ${tx.id}`);
+        }
+      } else if (choice === "3") {
+        await sync();
+        const balance = getBalance(copy.chain(), wallet.address);
+        const spendable = getSpendable(copy.chain(), await waiting(), wallet.address);
+        console.log(`Balance: ${balance} ${COIN.symbol}${spendable !== balance ? ` (${spendable} available, the rest is leaving in a waiting transfer)` : ""}`);
+      } else if (choice === "4") {
+        await sync();
+        const entries = txHistory(copy.chain(), await waiting(), wallet.address);
+        if (entries.length === 0) console.log("No activity.");
+        for (const e of entries.slice(0, 40)) {
+          const other = e.direction === "in" ? (e.tx.from === null ? "mining reward" : label(e.tx.from)) : label(e.tx.to);
+          const where =
+            e.blockIndex === null ? "waiting" : `block #${e.blockIndex}, ${tip().index - e.blockIndex + 1} confirmation(s)`;
+          console.log(`${e.direction === "in" ? "+" : "-"}${String(e.tx.amount).padEnd(8)} ${where.padEnd(34)} ${other}`);
+        }
+        if (entries.length > 40) console.log(`... and ${entries.length - 40} older ones.`);
+      } else if (choice === "5") await sync();
+      else if (choice === "6") {
+        const names = Object.keys(store.load());
+        console.log(`Wallets on this computer: ${names.join(", ")}`);
+        const wanted = await ask("Name of the wallet to use (a new name creates one): ");
+        if (!wanted) fail("give a name.");
+        if (!store.load()[wanted]) {
+          const secret = await ask("Secret key to import (leave empty to create a brand new wallet): ");
+          const created = secret ? importWallet(wanted, secret) : createWallet(wanted);
+          if (!created) fail("this secret key is not valid.");
+          const wallets = store.load();
+          wallets[wanted] = created;
+          store.save(wallets);
+          console.log(`Wallet "${wanted}" saved. Address: ${created.address}`);
+        }
+        name = wanted;
+        seenBalance = getBalance(chain, mine().address);
+      } else if (/^a$/i.test(choice)) {
+        await aiChat(node, wallet);
+        continue;
+      } else if (/^e$/i.test(choice)) {
+        await sync();
+        const entries = txHistory(copy.chain(), await waiting(), wallet.address);
+        const rows = entries.map((e) => {
+          const other = e.direction === "in" ? (e.tx.from ?? "mining reward") : e.tx.to;
+          return [e.blockIndex ?? "waiting", e.direction === "in" ? "received" : "sent", e.tx.amount, e.tx.fee, other, e.tx.id].join(",");
+        });
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+        const target = join(dir, `activity-${name}-${stamp}.csv`);
+        writeFileSync(target, ["block,direction,amount,fee,other party,transfer number", ...rows].join("\n") + "\n");
+        console.log(`${entries.length} line(s) written to ${target}`);
+      } else if (/^n$/i.test(choice)) {
+        const stats = await request(`${node}/stats`);
+        console.log(`Block          : ${stats.height}`);
+        console.log(`Difficulty     : ${stats.difficultyBits} bits`);
+        console.log(`Network speed  : ${formatRate(stats.networkHashrate)}`);
+        console.log(`Block reward   : ${stats.blockReward} ${COIN.symbol}`);
+        console.log(`Mined so far   : ${stats.supply} ${COIN.symbol}`);
+        console.log(`On this computer: block ${tip().index}${copy.isSynced() ? ", in sync" : ""}`);
+      } else if (choice === "7") {
+        console.log(`Address    : ${wallet.address}`);
+        console.log(`Secret key : ${wallet.secretKey}   (never show it to anyone)`);
+      } else if (choice === "8") {
+        const list = contacts.load();
+        const names = Object.keys(list);
+        if (names.length === 0) console.log("No contact yet.");
+        for (const n of names) console.log(`${n.padEnd(16)} ${list[n] ?? ""}`);
+        const who = await ask("\nName to add or remove (leave empty to go back): ");
+        if (who) {
+          if (list[who]) {
+            const sure = await ask(`Remove "${who}"? (yes / no): `);
+            if (/^y(es)?$/i.test(sure)) delete list[who];
+          } else {
+            const address = await ask(`Address of ${who} (it starts with BRK): `);
+            if (!ADDRESS.test(address)) fail("this is not a Brinkcoin address.");
+            list[who] = address;
+          }
+          contacts.save(list);
+          console.log("Contacts saved.");
+        }
+      } else if (choice === "9") {
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+        const target = join(dir, `wallets-backup-${stamp}.json`);
+        writeFileSync(target, JSON.stringify(store.load(), null, 2), { mode: 0o600 });
+        console.log(`Backup written to ${target}`);
+        console.log("Copy this file to a USB key or another safe place. Whoever has it can spend your coins.");
+      } else console.log("Not understood: type one of the numbers in the menu.");
+    } catch (error) {
+      console.log(`\nError: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    await ask("\nPress Enter to go back to the menu...");
+  }
+}
+
+// ---------- wallet window: the wallet in a page served to the browser on this computer ----------
+
+/** Opens an address in the default browser. Returns false when that could not even be tried. */
+function openBrowser(url: string): boolean {
+  try {
+    const [command, args] =
+      process.platform === "win32"
+        ? ["cmd", ["/c", "start", "", url]]
+        : process.platform === "darwin"
+          ? ["open", [url]]
+          : ["xdg-open", [url]];
+    const child = spawn(command as string, args as string[], { stdio: "ignore", detached: true });
+    child.on("error", () => {});
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const WALLET_NAME = /^[A-Za-z0-9_-]{1,30}$/;
+
+/**
+ * The wallet with a real window. The program keeps the keys and the copy of the chain; the page
+ * only shows them and asks for actions. It listens on this computer alone, and every request must
+ * carry the key printed in the address the program opened.
+ */
+async function runWalletWindow(o: Options) {
+  inMenu = true;
+  const dir = flag(o, "data", "brinkcoin-data");
+  const node = trimUrl(flag(o, "node", DEFAULT_NODE));
+  const store = walletStore(dir);
+  const contacts = contactStore(dir);
+  const copy = openChainCopy(dir, node, true);
+  const { tip, sync, waiting } = copy;
+
+  let name = Object.keys(store.load()).find((n) => n !== "pool") ?? "";
+  if (!name) {
+    name = "main";
+    const wallets = store.load();
+    wallets[name] = createWallet(name);
+    store.save(wallets);
+    console.log(`Your wallet "${name}" was just created in ${store.file}`);
+    console.log(`Keep a copy of the ${dir} folder: without it, your coins are lost.`);
+  }
+  const mine = (): Wallet => store.load()[name] ?? fail("wallet not found.");
+  const label = (address: string): string => {
+    const known = Object.entries(contacts.load()).find(([, a]) => a === address);
+    if (known) return known[0];
+    if (address === AI_ADDRESS) return "Brink AI";
+    const own = Object.values(store.load()).find((w) => w.address === address);
+    return own ? `${own.name} (yours)` : address;
+  };
+  const text = (value: unknown, what: string): string => {
+    if (typeof value !== "string" || value.length === 0 || value.length > 4000) throw new Error(`Give ${what}.`);
+    return value;
+  };
+  const stamp = () => new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+
+  console.log("Reading the blockchain kept on this computer...");
+  await sync(true);
+  let seenBalance = getBalance(copy.chain(), mine().address);
+  let news = "";
+  let pending: Tx[] = [];
+  let network: { hashrate: number; reward: number } | null = null;
+  const follow = async () => {
+    pending = await waiting();
+    const stats = await request(`${node}/stats`).catch(() => null);
+    if (stats) network = { hashrate: Number(stats.networkHashrate) || 0, reward: Number(stats.blockReward) || 0 };
+    const now = getBalance(copy.chain(), mine().address);
+    if (now > seenBalance) news = `You received ${now - seenBalance} ${COIN.symbol}.`;
+    seenBalance = now;
+  };
+  await follow();
+  copy.keep(SYNC_EVERY_MS, () => void follow().catch(() => {}));
+
+  /** Builds the transfer the page asked for, checked against the copy of the chain. */
+  const prepare = async (toInput: unknown, amountInput: unknown) => {
+    const wallet = mine();
+    const typed = text(toInput, "the recipient's address").trim();
+    const to = contacts.load()[typed] ?? store.load()[typed]?.address ?? typed;
+    if (!ADDRESS.test(to)) throw new Error("This is not a Brinkcoin address: it starts with BRK and has 35 characters.");
+    if (!(await sync(true))) throw new Error("The network cannot be reached right now. Try again in a moment.");
+    pending = await waiting();
+    const fee = requiredFee(wallet.address, to);
+    const spendable = getSpendable(copy.chain(), pending, wallet.address);
+    const amount = /^all$/i.test(String(amountInput)) ? spendable - fee : Number(amountInput);
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+      throw new Error(spendable <= fee ? `There is not enough in this wallet to cover the ${fee} ${COIN.symbol} fee.` : "The amount must be a whole number of BRK above zero.");
+    }
+    if (amount + fee > spendable) {
+      throw new Error(`Not enough coins: ${amount} + ${fee} fee is more than the ${spendable} ${COIN.symbol} you can spend.`);
+    }
+    const tx = signTx(wallet, to, amount, fee, getNextSeq(copy.chain(), pending, wallet.address));
+    // The fee is checked as if the rule already applied, so a transfer signed today stays valid tomorrow.
+    const reason = checkNewTx(copy.chain(), pending, tx, Math.max(tip().index + 1, FEE_FROM_HEIGHT));
+    if (reason) throw new Error(reason);
+    return { tx, to, amount, fee, label: label(to) === to ? to : `${label(to)} — ${to}` };
+  };
+
+  const routes: Record<string, (body: any) => Promise<unknown> | unknown> = {
+    "GET /api/state": () => {
+      const wallet = mine();
+      const chain = copy.chain();
+      const entries = txHistory(chain, pending, wallet.address);
+      const said = news;
+      news = "";
+      return {
+        name,
+        address: wallet.address,
+        balance: getBalance(chain, wallet.address),
+        spendable: getSpendable(chain, pending, wallet.address),
+        height: tip().index,
+        synced: copy.isSynced(),
+        fee: TX_FEE,
+        news: said,
+        network,
+        contacts: contacts.load(),
+        wallets: Object.values(store.load()).map((w) => ({ name: w.name, address: w.address, balance: getBalance(chain, w.address) })),
+        historyTotal: entries.length,
+        history: entries.slice(0, 200).map((e) => ({
+          id: e.tx.id,
+          direction: e.direction,
+          amount: e.tx.amount,
+          fee: e.direction === "out" ? e.tx.fee : 0,
+          other: e.direction === "in" ? (e.tx.from === null ? "mining reward" : label(e.tx.from)) : label(e.tx.to),
+          block: e.blockIndex,
+          confirmations: e.blockIndex === null ? 0 : tip().index - e.blockIndex + 1,
+        })),
+      };
+    },
+    "POST /api/quote": async (body) => {
+      const { to, amount, fee, label: shown } = await prepare(body?.to, body?.amount);
+      return { to, amount, fee, label: shown };
+    },
+    "POST /api/send": async (body) => {
+      const { tx, amount, fee } = await prepare(body?.to, body?.amount);
+      await request(`${node}/tx`, tx);
+      pending = await waiting();
+      return { id: tx.id, amount, fee };
+    },
+    "POST /api/contacts": (body) => {
+      const who = text(body?.name, "a name").trim().slice(0, 40);
+      const list = contacts.load();
+      if (body?.address === null) delete list[who];
+      else {
+        const address = text(body?.address, "an address").trim();
+        if (!ADDRESS.test(address)) throw new Error("This is not a Brinkcoin address.");
+        list[who] = address;
+      }
+      contacts.save(list);
+      return { ok: true };
+    },
+    "POST /api/wallet": (body) => {
+      const wanted = text(body?.name, "a name for the wallet").trim();
+      if (!WALLET_NAME.test(wanted)) throw new Error("A wallet name uses letters, numbers, - and _ only.");
+      const wallets = store.load();
+      if (!wallets[wanted]) {
+        const secret = typeof body?.secret === "string" ? body.secret.trim() : "";
+        const created = secret ? importWallet(wanted, secret) : createWallet(wanted);
+        if (!created) throw new Error("This secret key is not valid.");
+        wallets[wanted] = created;
+        store.save(wallets);
+      }
+      name = wanted;
+      seenBalance = getBalance(copy.chain(), mine().address);
+      news = "";
+      return { name, address: mine().address };
+    },
+    "POST /api/secret": () => ({ secretKey: mine().secretKey }),
+    "POST /api/backup": () => {
+      const file = join(dir, `wallets-backup-${stamp()}.json`);
+      writeFileSync(file, JSON.stringify(store.load(), null, 2), { mode: 0o600 });
+      return { file: resolvePath(file) };
+    },
+    "POST /api/export": () => {
+      const entries = txHistory(copy.chain(), pending, mine().address);
+      const rows = entries.map((e) => {
+        const other = e.direction === "in" ? (e.tx.from ?? "mining reward") : e.tx.to;
+        return [e.blockIndex ?? "waiting", e.direction === "in" ? "received" : "sent", e.tx.amount, e.tx.fee, other, e.tx.id].join(",");
+      });
+      const file = join(dir, `activity-${name}-${stamp()}.csv`);
+      writeFileSync(file, ["block,direction,amount,fee,other party,transfer number", ...rows].join("\n") + "\n");
+      return { file: resolvePath(file), lines: entries.length };
+    },
+    "GET /api/ai/info": () => aiInfo(node, mine().address),
+    "POST /api/ai/topup": async (body) => {
+      const amount = Number(body?.amount);
+      if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("The amount must be a whole number of BRK above zero.");
+      const info = await aiInfo(node, mine().address);
+      const { tx } = await prepare(info.payTo, amount);
+      await request(`${node}/tx`, tx);
+      pending = await waiting();
+      return { ok: true };
+    },
+    "POST /api/ai/ask": async (body) => {
+      const question = text(body?.question, "a question").trim();
+      const via: AiVia = body?.via === "miners" ? "miners" : "site";
+      const history: AiTurn[] = Array.isArray(body?.history)
+        ? body.history.filter((t: any) => (t?.role === "user" || t?.role === "assistant") && typeof t?.text === "string")
+        : [];
+      const signed = signAiRequest(mine(), question, Date.now(), via, trimHistory(history));
+      return via === "miners" ? askAiMiners(node, signed) : streamAiAnswer(node, signed, () => {});
+    },
+    "POST /api/quit": () => {
+      setTimeout(() => process.exit(0), 200);
+      return { ok: true };
+    },
+  };
+
+  const key = randomBytes(16).toString("hex");
+  const firstPort = Number(flag(o, "port", "8480"));
+  const listen = (port: number): Promise<number> =>
+    new Promise((resolve, reject) => {
+      const server = createServer(async (req, res) => {
+        const send = (status: number, data: unknown) => {
+          res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+          res.end(JSON.stringify(data));
+        };
+        try {
+          // Only this computer's own browser, on the address the program opened, is answered.
+          if (!/^(127\.0\.0\.1|localhost):\d+$/.test(req.headers.host ?? "")) return send(403, { error: "refused" });
+          const url = new URL(req.url ?? "/", "http://127.0.0.1");
+          if (req.method === "GET" && url.pathname === "/") {
+            res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+            return res.end(WALLET_PAGE);
+          }
+          const handler = routes[`${req.method} ${url.pathname}`];
+          if (!handler) return send(404, { error: "unknown address" });
+          if (req.headers["x-brk-key"] !== key) return send(403, { error: "This page was not opened by the wallet program. Close it and use the address the program shows." });
+          const body = req.method === "POST" ? await readBody(req) : null;
+          send(200, await handler(body));
+        } catch (error) {
+          send(400, { error: error instanceof Error ? error.message : "error" });
+        }
+      });
+      server.once("error", (error: NodeJS.ErrnoException) => {
+        if (error.code === "EADDRINUSE" && port < firstPort + 20) resolve(listen(port + 1));
+        else reject(new Error(error.code === "EADDRINUSE" ? "no free port for the wallet window." : error.message));
+      });
+      server.listen(port, "127.0.0.1", () => resolve(port));
+    });
+  const port = await listen(firstPort);
+  const address = `http://127.0.0.1:${port}/?k=${key}`;
+
+  console.log("");
+  console.log("==============================================");
+  console.log(`  BRINKCOIN WALLET (${COIN.symbol})`);
+  console.log("==============================================");
+  console.log(`  Wallet: ${name} · ${seenBalance} ${COIN.symbol} · block ${tip().index}`);
+  console.log("");
+  if (flag(o, "no-open", "") !== "true") openBrowser(address);
+  console.log("  The wallet opens in your browser. If it does not, copy this address into it:");
+  console.log(`  ${address}`);
+  console.log("");
+  console.log("  Keep this window open while you use the wallet. Close it to quit.");
+  console.log("  (Start the program with --text for the old text menu.)");
+  await new Promise<never>(() => {});
+}
+
+// ---------- connection for exchanges: answers the usual Bitcoin-style wallet commands ----------
+
+/**
+ * Lets an exchange or a shop plug Brinkcoin in the way it plugs in any coin: it sends JSON-RPC
+ * commands (getnewaddress, listsinceblock, sendtoaddress...) to this program, which keeps its own
+ * verified copy of the chain. Deposit addresses and their keys stay on this computer.
+ */
+async function runRpc(o: Options) {
+  const dir = flag(o, "data", "brinkcoin-data");
+  const node = trimUrl(flag(o, "node", DEFAULT_NODE));
+  const port = Number(flag(o, "port", "8332"));
+  const bind = flag(o, "bind", "127.0.0.1");
+  const store = walletStore(dir);
+  const copy = openChainCopy(dir, node, true);
+
+  const secretFile = join(dir, "rpc.json");
+  let user = flag(o, "rpcuser", "");
+  let password = flag(o, "rpcpassword", "");
+  if (!user || !password) {
+    if (existsSync(secretFile)) ({ user, password } = JSON.parse(readFileSync(secretFile, "utf8")));
+    else {
+      user = "brinkcoin";
+      password = createWallet("x").secretKey.slice(0, 40);
+      writeFileSync(secretFile, JSON.stringify({ user, password }, null, 2), { mode: 0o600 });
+    }
+  }
+  const expected = `Basic ${Buffer.from(`${user}:${password}`).toString("base64")}`;
+
+  await copy.sync(true);
+  copy.keep(SYNC_EVERY_MS);
+
+  class RpcError extends Error {
+    constructor(readonly code: number, message: string) {
+      super(message);
+    }
+  }
+  const confirmations = (blockIndex: number | null) => (blockIndex === null ? 0 : copy.tip().index - blockIndex + 1);
+  const owned = () => new Map(Object.entries(store.load()).map(([name, w]) => [w.address, name] as const));
+  const blockView = (block: Block) => ({
+    hash: block.hash,
+    height: block.index,
+    confirmations: confirmations(block.index),
+    time: Math.floor(block.timestamp / 1000),
+    previousblockhash: block.prevHash,
+    difficulty: block.difficulty,
+    nonce: block.nonce,
+    miner: block.miner,
+    tx: block.txs.map((tx) => tx.id),
+  });
+  /** One line per movement that touches an address of this wallet, oldest first. */
+  const movements = async (fromHeight = 0) => {
+    const mine = owned();
+    const lines: Record<string, unknown>[] = [];
+    const add = (tx: Tx, block: Block | null) => {
+      const common = {
+        txid: tx.id,
+        amount: tx.amount,
+        confirmations: confirmations(block?.index ?? null),
+        ...(block ? { blockhash: block.hash, blockheight: block.index, blocktime: Math.floor(block.timestamp / 1000), time: Math.floor(block.timestamp / 1000) } : {}),
+      };
+      if (mine.has(tx.to)) lines.push({ ...common, category: tx.from === null ? "generate" : "receive", address: tx.to, label: mine.get(tx.to) });
+      if (tx.from !== null && mine.has(tx.from)) lines.push({ ...common, category: "send", address: tx.to, amount: -tx.amount, fee: -tx.fee, label: mine.get(tx.from) });
+    };
+    for (const block of copy.chain()) if (block.index >= fromHeight) for (const tx of block.txs) add(tx, block);
+    for (const tx of await copy.waiting()) add(tx, null);
+    return lines;
+  };
+  const text = (value: unknown, what: string): string => {
+    if (typeof value !== "string" || !value) throw new RpcError(-8, `${what} must be given as text`);
+    return value;
+  };
+
+  const methods: Record<string, (params: unknown[]) => Promise<unknown> | unknown> = {
+    getblockcount: () => copy.tip().index,
+    getbestblockhash: () => copy.tip().hash,
+    getblockchaininfo: () => ({
+      chain: "main",
+      coin: COIN.symbol,
+      blocks: copy.tip().index,
+      bestblockhash: copy.tip().hash,
+      difficulty: nextDifficulty(copy.chain()),
+      synced: copy.isSynced(),
+    }),
+    getblockhash: ([height]) => copy.chain()[Number(height)]?.hash ?? Promise.reject(new RpcError(-8, "Block height out of range")),
+    getblock: ([hash]) => {
+      const block = copy.chain().find((b) => b.hash === hash);
+      if (!block) throw new RpcError(-5, "Block not found");
+      return blockView(block);
+    },
+    validateaddress: ([address]) => ({
+      isvalid: typeof address === "string" && ADDRESS.test(address),
+      address,
+      ismine: typeof address === "string" && owned().has(address),
+    }),
+    getnewaddress: ([label]) => {
+      const wallets = store.load();
+      let name = typeof label === "string" && label ? label : "";
+      if (!name || wallets[name]) {
+        let n = Object.keys(wallets).length + 1;
+        while (wallets[`${name || "deposit"}-${n}`]) n++;
+        name = `${name || "deposit"}-${n}`;
+      }
+      const wallet = createWallet(name);
+      wallets[name] = wallet;
+      store.save(wallets);
+      return wallet.address;
+    },
+    getbalance: async () => {
+      const pending = await copy.waiting();
+      let total = 0;
+      for (const address of owned().keys()) total += getSpendable(copy.chain(), pending, address);
+      return total;
+    },
+    getreceivedbyaddress: ([address, minconf]) => {
+      const wanted = text(address, "The address");
+      const need = Number(minconf ?? 1);
+      let total = 0;
+      for (const block of copy.chain()) {
+        if (confirmations(block.index) < need) continue;
+        for (const tx of block.txs) if (tx.to === wanted) total += tx.amount;
+      }
+      return total;
+    },
+    listtransactions: async ([, count, skip]) => {
+      const all = await movements();
+      const end = all.length - Number(skip ?? 0);
+      return all.slice(Math.max(0, end - Number(count ?? 10)), Math.max(0, end));
+    },
+    listsinceblock: async ([hash, targetConfirmations]) => {
+      const from = typeof hash === "string" && hash ? copy.chain().find((b) => b.hash === hash) : undefined;
+      if (typeof hash === "string" && hash && !from) throw new RpcError(-5, "Block not found");
+      const depth = Math.max(1, Number(targetConfirmations ?? 1));
+      const last = copy.chain()[Math.max(0, copy.tip().index - depth + 1)] ?? copy.tip();
+      return { transactions: await movements(from ? from.index + 1 : 0), lastblock: last.hash };
+    },
+    gettransaction: async ([txid]) => {
+      const id = text(txid, "The transfer number");
+      for (const block of copy.chain()) {
+        const tx = block.txs.find((t) => t.id === id);
+        if (tx) {
+          return { txid: id, amount: tx.amount, fee: tx.fee, from: tx.from, to: tx.to, confirmations: confirmations(block.index), blockhash: block.hash, blockheight: block.index, time: Math.floor(block.timestamp / 1000) };
+        }
+      }
+      const tx = (await copy.waiting()).find((t) => t.id === id);
+      if (!tx) throw new RpcError(-5, "Invalid or non-wallet transaction id");
+      return { txid: id, amount: tx.amount, fee: tx.fee, from: tx.from, to: tx.to, confirmations: 0 };
+    },
+    sendtoaddress: async ([address, amount]) => {
+      const to = text(address, "The address");
+      if (!ADDRESS.test(to)) throw new RpcError(-5, "Invalid Brinkcoin address");
+      const value = Number(amount);
+      if (!Number.isSafeInteger(value) || value <= 0) throw new RpcError(-3, "Amount must be a whole number of BRK above zero");
+      if (!(await copy.sync(true))) throw new RpcError(-9, "The Brinkcoin node cannot be reached");
+      const pending = await copy.waiting();
+      // Brinkcoin has one balance per address: the payment leaves from the fullest one that covers it.
+      const source = Object.values(store.load())
+        .map((wallet) => ({ wallet, spendable: getSpendable(copy.chain(), pending, wallet.address) }))
+        .filter((s) => s.wallet.address !== to && s.spendable >= value + requiredFee(s.wallet.address, to))
+        .sort((a, b) => b.spendable - a.spendable)[0];
+      if (!source) throw new RpcError(-6, `Insufficient funds: no single address holds this amount plus the ${TX_FEE} BRK fee`);
+      const tx = signTx(source.wallet, to, value, requiredFee(source.wallet.address, to), getNextSeq(copy.chain(), pending, source.wallet.address));
+      const reason = checkNewTx(copy.chain(), pending, tx);
+      if (reason) throw new RpcError(-26, reason);
+      await request(`${node}/tx`, tx);
+      return tx.id;
+    },
+  };
+  methods["help"] = () => Object.keys(methods).sort().join("\n");
+
+  const server = createServer(async (req, res) => {
+    const send = (status: number, data: unknown) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+    if (req.headers.authorization !== expected) {
+      res.writeHead(401, { "www-authenticate": 'Basic realm="brinkcoin"' });
+      return res.end();
+    }
+    if (req.method !== "POST") return send(405, { result: null, error: { code: -32600, message: "POST only" }, id: null });
+    let id: unknown = null;
+    try {
+      const body = (await readBody(req)) as { id?: unknown; method?: unknown; params?: unknown } | null;
+      id = body?.id ?? null;
+      const method = typeof body?.method === "string" ? methods[body.method] : undefined;
+      if (!method) return send(404, { result: null, error: { code: -32601, message: "Method not found" }, id });
+      const result = await method(Array.isArray(body?.params) ? body.params : []);
+      send(200, { result, error: null, id });
+    } catch (error) {
+      const code = error instanceof RpcError ? error.code : -1;
+      send(500, { result: null, error: { code, message: error instanceof Error ? error.message : "error" }, id });
+    }
+  });
+  server.on("error", (error: NodeJS.ErrnoException) =>
+    fail(error.code === "EADDRINUSE" ? `port ${port} is already in use.` : error.message),
+  );
+  server.listen(port, bind, () => {
+    log(`Exchange connection (JSON-RPC) listening on http://${bind}:${port}`);
+    log(`User: ${user}   Password: ${existsSync(secretFile) ? `kept in ${secretFile}` : "the one you gave"}`);
+    log(`Following ${node} · ${copy.tip().index} blocks verified`);
+  });
+}
+
+/** Shows why the program stops and waits for a key, so a window opened by a double-click stays readable. */
+let closing = false;
+function closeAfterKey(error: unknown) {
+  if (closing) return;
+  closing = true;
+  console.error(`\nError: ${error instanceof Error ? error.message : String(error)}`);
+  if (!inMenu || !process.stdin.isTTY) process.exit(1);
+  ask("Press Enter to close...").then(
+    () => process.exit(1),
+    () => process.exit(1),
+  );
+}
+
+function main() {
+  process.on("uncaughtException", closeAfterKey);
+  process.on("unhandledRejection", closeAfterKey);
+  void start().catch(closeAfterKey);
+}
+
+async function start() {
+  const argv = process.argv.slice(2);
+  // Options may come without a command: the menu then opens with them.
+  const command = argv[0]?.startsWith("--") ? undefined : argv[0];
+  const o = parseArgs(command === undefined ? argv : argv.slice(1));
+  const chosenNode = o.flags["node"]?.at(-1);
+  if (chosenNode && chosenNode !== "true") DEFAULT_NODE = trimUrl(chosenNode);
+  const usesOnlineNode =
+    ["wallet", "mine", "pool", "wallet-app", "rpc", "ai", "lend"].includes(command ?? "") || (command === undefined && process.stdin.isTTY);
+  if (usesOnlineNode && !o.flags["node"]) await findOnlineNode();
+  if (command === "wallet-app") {
+    // A window when a browser can show it; the text menu on request.
+    if (o.flags["text"]) await runWalletApp(o);
+    else await runWalletWindow(o);
+    process.exit(0);
+  }
+  if (command === undefined && process.stdin.isTTY) {
+    await runMenu();
+    process.exit(0);
+  }
+  if (command === "node") runNode(o);
+  else if (command === "wallet") runWallet(o).catch((error: Error) => fail(error.message));
+  else if (command === "mine") runMiner(o).catch((error: Error) => fail(error.message));
+  else if (command === "pool") runPool(o);
+  else if (command === "rpc") runRpc(o).catch((error: Error) => fail(error.message));
+  else if (command === "ai") runAi(o).catch((error: Error) => fail(error.message));
+  else if (command === "lend") runLend(o).catch((error: Error) => fail(error.message));
+  else console.log(HELP);
+}
+
+if (isMainThread) main();
+else workerLoop();
