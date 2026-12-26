@@ -35,3 +35,27 @@ export function computeProfit(input: ProfitInput): ProfitResult {
     paybackDays: profitPerDay > 0 ? hardwareCost / profitPerDay : null,
   };
 }
+
+export type MiningEstimate = {
+  /** part of the network's work done by this miner, between 0 and 1 */
+  share: number;
+  blocksPerDay: number;
+  coinsPerDay: number;
+};
+
+/**
+ * What a miner finds on average at today's network speed. Joining adds the miner's own speed to
+ * the network, so the share is mine / (network + mine), never more than the whole.
+ */
+export function estimateMining(input: {
+  myHashrate: number;
+  networkHashrate: number;
+  blockReward: number;
+  blockSeconds: number;
+}): MiningEstimate {
+  const mine = Math.max(0, input.myHashrate);
+  const total = Math.max(0, input.networkHashrate) + mine;
+  const share = total > 0 ? mine / total : 0;
+  const blocksPerDay = (86_400 / input.blockSeconds) * share;
+  return { share, blocksPerDay, coinsPerDay: blocksPerDay * input.blockReward };
+}

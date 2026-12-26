@@ -3,7 +3,7 @@
 // so an older address stays in the list as a fallback when the site moves.
 export const SITE_URL = "https://mybrinkcoin.com";
 /** The version of the downloadable programs the site serves. */
-export const PROGRAM_VERSION = 14;
+export const PROGRAM_VERSION = 15;
 
 export const ONLINE_NODES = [
   `${SITE_URL}/api/public`,

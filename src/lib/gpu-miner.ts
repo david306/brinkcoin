@@ -134,6 +134,8 @@ export type GpuMiner = {
   name: string;
   /** Tries about `count` nonces from `base`; returns the candidates found and how many were tried. */
   search(prefix: string, base: number, count: number, bits: number): Promise<{ hits: number[]; searched: number }>;
+  /** Lets go of the card, before it is opened again after a failure. */
+  close(): void;
 };
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -208,6 +210,13 @@ export async function createGpuMiner(
         read.unmap();
         const found = Math.min(words[0] ?? 0, MAX_HITS);
         return { hits: Array.from(words.subarray(1, 1 + found)), searched: groups * GROUP * rows };
+      },
+      close() {
+        try {
+          device.destroy();
+        } catch {
+          // already gone
+        }
       },
     };
   } catch {

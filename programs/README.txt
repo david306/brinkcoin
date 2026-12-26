@@ -40,6 +40,18 @@ program is not signed: click "More info", then "Run anyway".
 
 BEFORE YOU START
 ----------------
+VERSION 15: A MORE COMPLETE MINER
+  Speed test:  brinkcoin benchmark   (or B in the menu). It measures your card
+               for 15 seconds and estimates the BRK a day, solo and in the pool.
+               Nothing is mined and nothing is sent.
+  Live screen: an estimate of the BRK a day at your speed, and in the pool what
+               the pool owes you before the next payout. These are averages
+               from today's network speed, not promises.
+  Keys:        P pauses or resumes, + and - change the card's power by 10%,
+               Q stops and shows a summary of the session.
+  Refusals:    when the pool refuses a share, the screen says why.
+  Recovery:    a card that stops answering is restarted by the miner itself.
+
 VERSION 14: GRAPHICS CARD SETTINGS
   --power 60   the card works 60% of the time (10 to 100): cooler, quieter, slower.
   --card eco   use the integrated or most economical card; --card fast (default)

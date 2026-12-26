@@ -20,6 +20,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { availableParallelism, networkInterfaces } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
+import { emitKeypressEvents } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
@@ -58,8 +59,9 @@ import { type AiTurn, type AiVia, AI_MAX_ANSWER, signAiRequest, signAiWork, trim
 import { askAiMiners, streamAiAnswer } from "../src/lib/ai-client";
 import { GPU_NONCE_MAX, GPU_NONCE_MIN } from "../src/lib/gpu-job";
 import { gpuRestMs } from "../src/lib/gpu-job";
+import { estimateMinerDay, stepPower } from "../src/lib/mining-display";
 import { type GpuMiner, GPU_MAX_BATCH, createGpuMiner } from "../src/lib/gpu-miner";
-import { type Payout, POOL_PAYOUT_MIN, POOL_SLICE_STEP, computePayouts, settleOwed, nonceBase as sliceBase, pickSlice, shareTerms } from "../src/lib/pool";
+import { type Payout, POOL_FEE_PCT, POOL_PAYOUT_MIN, POOL_SLICE_STEP, computePayouts, settleOwed, nonceBase as sliceBase, pickSlice, shareTerms } from "../src/lib/pool";
 import { ONLINE_NODES } from "../src/lib/site";
 import { WALLET_PAGE } from "./wallet-page";
 import { startStratumBridge, startStratumServer } from "./stratum";
@@ -125,7 +127,13 @@ function sparkline(values: number[]): string {
  * visible instead of scrolling away. Only in a real window; --plain or a redirected output keeps
  * the plain lines.
  */
-function liveScreen(plain: boolean, title: string, rows: () => [string, string][], speed: () => number) {
+function liveScreen(
+  plain: boolean,
+  title: string,
+  rows: () => [string, string][],
+  speed: () => number,
+  hint = "Close this window to stop. Start with --plain for a plain scrolling log.",
+) {
   if (plain || !process.stdout.isTTY) return;
   const events: string[] = [];
   const speeds: number[] = [];
@@ -147,7 +155,7 @@ function liveScreen(plain: boolean, title: string, rows: () => [string, string][
       "  Latest events",
       ...(events.length > 0 ? events : ["(nothing yet)"]).map((e) => `  ${e}`),
       rule,
-      "  Close this window to stop. Start with --plain for a plain scrolling log.",
+      `  ${hint}`,
     ];
     // Each line is cut to the window and wiped to its end, then what is left below is cleared.
     process.stdout.write(`\x1b[H${lines.map((l) => `${l.slice(0, width)}\x1b[K`).join("\n")}\n\x1b[J`);
@@ -747,6 +755,8 @@ type QueuedShare = { jobId: string; nonce: number; weight: number; tries: number
 function shareSender(pool: string, address: string) {
   const queue: QueuedShare[] = [];
   const stats = { accepted: 0, rejected: 0, blocks: 0 };
+  /** When each reason was last written, so the same refusal does not fill the screen. */
+  const told = new Map<string, number>();
   let sending = 0;
   const pump = () => {
     while (sending < 3 && queue.length > 0) {
@@ -763,7 +773,14 @@ function shareSender(pool: string, address: string) {
         })
         .catch((error: Error) => {
           if (error.message.startsWith("cannot reach") && share.tries < 3) queue.push({ ...share, tries: share.tries + 1 });
-          else stats.rejected++;
+          else {
+            stats.rejected++;
+            const reason = error.message.replace(/\.$/, "");
+            if (Date.now() - (told.get(reason) ?? 0) > 60_000) {
+              told.set(reason, Date.now());
+              log(`Share refused by the pool: ${reason}${/stale/i.test(reason) ? " (a new block arrived first)" : ""}.`);
+            }
+          }
         })
         .finally(() => {
           sending--;
@@ -785,11 +802,123 @@ function shareSender(pool: string, address: string) {
   };
 }
 
+const coins = (n: number) => (n >= 100 ? String(Math.round(n)) : n.toFixed(n >= 1 ? 1 : 3));
+
+/** Reads the network's speed, and in a pool what the pool owes this miner, to show what mining brings. */
+function outlookTracker(node: string, pool: string | null, address: string) {
+  let network = 0;
+  let reward = 0;
+  let feePct: number | null = null;
+  let minPayout = POOL_PAYOUT_MIN;
+  let owed: number | null = null;
+  let roundPct: number | null = null;
+  /** True for a pool that does not say what it owes. */
+  let silent = false;
+  const refresh = async () => {
+    await request(`${node}/stats`).then(
+      (s) => {
+        if (Number.isFinite(s?.networkHashrate)) network = s.networkHashrate;
+        if (isInt(s?.blockReward)) reward = s.blockReward;
+      },
+      () => {},
+    );
+    if (!pool) return;
+    await request(`${pool}/stats`).then(
+      (s) => {
+        if (Number.isFinite(s?.feePct)) feePct = s.feePct;
+        if (isInt(s?.minPayout) && s.minPayout > 0) minPayout = s.minPayout;
+        // Only the Brinkcoin pool publishes what it owes each miner.
+        if (!Array.isArray(s?.active)) {
+          silent = true;
+          return;
+        }
+        const mine = s.active.find((m: any) => m?.address === address);
+        owed = Number.isFinite(mine?.owed) ? mine.owed : 0;
+        const round = Array.isArray(s?.shares) ? s.shares.find((m: any) => m?.address === address) : null;
+        roundPct = Number.isFinite(round?.shares) && s.totalShares > 0 ? (round.shares / s.totalShares) * 100 : 0;
+      },
+      () => {},
+    );
+  };
+  void refresh();
+  setInterval(() => void refresh(), 45_000);
+  return {
+    perDay(hashrate: number): number | null {
+      return estimateMinerDay({ hashrate, networkHashrate: network, blockReward: reward, poolFeePct: pool ? (feePct ?? POOL_FEE_PCT) : 0 });
+    },
+    estimate(hashrate: number): string {
+      const day = this.perDay(hashrate);
+      if (day === null) return "waiting for the network's speed...";
+      return `about ${coins(day)} ${COIN.symbol} a day at this speed${pool ? ", after the pool fee" : ""} (an average, not a promise)`;
+    },
+    poolBalance(): string {
+      if (silent) return "this pool does not publish it";
+      if (owed === null) return "reading the pool's books...";
+      return `${coins(owed)} of ${minPayout} ${COIN.symbol} before the next payout · ${(roundPct ?? 0).toFixed(1)}% of this round's work`;
+    },
+  };
+}
+
+type MinerKey = "pause" | "up" | "down" | "quit";
+
+/** Listens to single keys while the live screen is on. False when the keyboard cannot be read that way. */
+function minerKeys(onKey: (key: MinerKey) => void): boolean {
+  if (!process.stdin.isTTY) return false;
+  try {
+    emitKeypressEvents(process.stdin);
+    // The menu's reader already reads key by key; without it, ask for it here.
+    if (!lineReader) process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.on("keypress", (text: string | undefined, key: { name?: string; ctrl?: boolean; sequence?: string } | undefined) => {
+      if (key?.ctrl && key.name === "c") return onKey("quit");
+      const typed = (text ?? key?.sequence ?? "").toLowerCase();
+      if (typed === "p" || typed === " ") onKey("pause");
+      else if (typed === "+" || typed === "=") onKey("up");
+      else if (typed === "-" || typed === "_") onKey("down");
+      else if (typed === "q") onKey("quit");
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Gives up on a card that stays silent, so the miner can open it again. */
+function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`no answer after ${Math.round(ms / 1000)} seconds`)), ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+const CARD_ANSWER_MS = 60_000;
+
 /** Mines with the graphics card; every result is checked again on the processor before it is sent. */
-async function mineWithCard(card: GpuMiner, node: string, pool: string | null, address: string, plain: boolean, power = 100) {
+async function mineWithCard(
+  card: GpuMiner,
+  reopen: () => Promise<GpuMiner | null>,
+  node: string,
+  pool: string | null,
+  address: string,
+  plain: boolean,
+  power = 100,
+) {
   log(`Graphics card in use: ${card.name}${power < 100 ? `, held to ${power}% of its time` : ""}`);
   const earnings = earningsTracker(node, address);
+  const outlook = outlookTracker(node, pool, address);
   const sender = pool ? shareSender(pool, address) : null;
+  const startedAt = Date.now();
+  let totalHashes = 0;
+  let paused = false;
+  let cardFailures = 0;
   let header: BlockHeader | null = null;
   let prefix = "";
   let jobId = "";
@@ -824,11 +953,58 @@ async function mineWithCard(card: GpuMiner, node: string, pool: string | null, a
       sender
         ? ["Shares", `${sender.stats.accepted} accepted · ${sender.stats.rejected} refused · ${sender.stats.blocks} blocks for the pool`]
         : ["Blocks found", String(blocks)],
+      ["Estimate", outlook.estimate(rate)],
+      ...(pool ? [["Pool balance", outlook.poolBalance()] as [string, string]] : []),
       ["Wallet", earnings().replace(/^ · /, "") || "reading the balance..."],
       ["Paying to", address],
+      ["Card power", `${power}%${paused ? " · PAUSED (press P to resume)" : ""}`],
     ],
     () => rate,
+    "P pause or resume · + and - card power · Q quit with a summary · --plain for a scrolling log",
   );
+
+  /** What this session did, written when the miner is stopped. */
+  const quit = () => {
+    const live = screen !== null;
+    screen = null;
+    try {
+      if (process.stdin.isTTY && !lineReader) process.stdin.setRawMode(false);
+    } catch {
+      // the keyboard is already back to normal
+    }
+    const seconds = Math.max(1, (Date.now() - startedAt) / 1000);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const lines = [
+      "",
+      "Mining stopped. This session:",
+      `  Time         ${pad(Math.floor(seconds / 3600))}:${pad(Math.floor(seconds / 60) % 60)}:${pad(Math.floor(seconds) % 60)}`,
+      `  Average      ${formatRate(totalHashes / seconds)}`,
+      sender
+        ? `  Shares       ${sender.stats.accepted} accepted · ${sender.stats.rejected} refused · ${sender.stats.blocks} blocks for the pool`
+        : `  Blocks found ${blocks}`,
+      ...(pool ? [`  Pool balance ${outlook.poolBalance()}`] : []),
+      `  Wallet       ${earnings().replace(/^ · /, "") || "balance not read"}`,
+      "",
+    ];
+    process.stdout.write(`${live ? "\x1b[2J\x1b[H" : ""}${lines.join("\n")}\n`);
+    process.exit(0);
+  };
+  process.on("SIGINT", quit);
+  if (screen) {
+    minerKeys((key) => {
+      if (key === "quit") return quit();
+      if (key === "pause") {
+        paused = !paused;
+        log(paused ? "Paused: the card is resting. Press P to mine again." : "Mining again.");
+      } else {
+        const next = stepPower(power, key === "up" ? 1 : -1);
+        if (next !== power) {
+          power = next;
+          log(`Card power set to ${power}%.`);
+        }
+      }
+    });
+  }
 
   /** Aims at about one share every five seconds. */
   const wantedExtra = () => {
@@ -890,6 +1066,11 @@ async function mineWithCard(card: GpuMiner, node: string, pool: string | null, a
 
   for (;;) {
     try {
+      if (paused) {
+        rate = 0;
+        await sleep(250);
+        continue;
+      }
       const now = Date.now();
       if (exhausted && prefix) {
         // The numbers of this job are used up: carry on without asking anyone.
@@ -925,7 +1106,33 @@ async function mineWithCard(card: GpuMiner, node: string, pool: string | null, a
       }
       const began = Date.now();
       const worked = prefix;
-      const result = await card.search(prefix, nonce, want, target);
+      let result: Awaited<ReturnType<GpuMiner["search"]>>;
+      try {
+        result = await withTimeout(card.search(prefix, nonce, want, target), CARD_ANSWER_MS);
+        cardFailures = 0;
+      } catch (error) {
+        // The card stopped answering (driver restart, sleep, a game taking it): open it again.
+        cardFailures++;
+        rate = 0;
+        log(`The graphics card did not answer: ${error instanceof Error ? error.message : "error"}.`);
+        if (cardFailures < 2) {
+          await sleep(1000);
+          continue;
+        }
+        log("Restarting the graphics card...");
+        card.close();
+        const next = await reopen().catch(() => null);
+        if (next) {
+          card = next;
+          cardFailures = 0;
+          batch = 1 << 18;
+          log(`Graphics card back at work: ${card.name}`);
+        } else {
+          log("The card is not available yet: trying again in 10 seconds.");
+          await sleep(10_000);
+        }
+        continue;
+      }
       const took = Date.now() - began;
       if (took < 80 && batch < GPU_MAX_BATCH) batch *= 2;
       else if (took > 300 && batch > 4096) batch /= 2;
@@ -933,6 +1140,7 @@ async function mineWithCard(card: GpuMiner, node: string, pool: string | null, a
       const rest = gpuRestMs(took, power);
       if (rest > 0) await sleep(rest);
       hashes += result.searched;
+      totalHashes += result.searched;
       if (took > 0) {
         const current = (result.searched / (took + rest)) * 1000;
         rate = rate === 0 ? current : rate * 0.8 + current * 0.2;
@@ -964,7 +1172,10 @@ async function mineWithCard(card: GpuMiner, node: string, pool: string | null, a
         const work = sender
           ? `shares ${sender.stats.accepted} accepted, ${sender.stats.rejected} refused · ${sender.stats.blocks} blocks for the pool`
           : `${blocks} blocks found`;
-        if (!screen) log(`${speed} · difficulty ${bits} bits · ${work}${earnings()}`);
+        if (!screen) {
+          const day = outlook.perDay(rate);
+          log(`${speed} · difficulty ${bits} bits · ${work}${day === null ? "" : ` · about ${coins(day)} ${COIN.symbol} a day`}${earnings()}`);
+        }
         hashes = 0;
         reportAt = Date.now();
       }
@@ -974,6 +1185,96 @@ async function mineWithCard(card: GpuMiner, node: string, pool: string | null, a
       prefix = "";
       await sleep(2000);
     }
+  }
+}
+
+/** Opens the card chosen with --card; called again when the card has to be restarted. */
+function cardOpener(o: Options): () => Promise<GpuMiner | null> {
+  const choice = flag(o, "card", "fast");
+  if (choice !== "fast" && choice !== "eco") throw new Error("--card is fast (the most powerful card) or eco (the integrated or most economical one).");
+  // For the tests only: the card fails this many searches after its first ones, as a lost card would.
+  let faults = Number(process.env["BRINKCOIN_TEST_CARD_FAULTS"]) || 0;
+  let calls = 0;
+  return async () => {
+    const card = await createGpuMiner(choice === "eco" ? "low-power" : "high-performance");
+    if (!card || faults <= 0) return card;
+    return {
+      ...card,
+      search: (...args) => (++calls > 5 && faults-- > 0 ? Promise.reject(new Error("device lost")) : card.search(...args)),
+    };
+  };
+}
+
+/** Measures how fast this computer mines, without mining: nothing is sent anywhere. */
+async function runBenchmark(o: Options) {
+  const node = trimUrl(flag(o, "node", DEFAULT_NODE));
+  const seconds = Math.min(120, Math.max(5, Number(flag(o, "seconds", "15")) || 15));
+  const power = Number(flag(o, "power", "100"));
+  if (!Number.isFinite(power) || power < 10 || power > 100) throw new Error("--power is a percentage from 10 to 100.");
+  const card = o.flags["cpu"] ? null : await cardOpener(o)();
+  // A text of the size of real work; no result can come out of it.
+  const prefix = `1|${Date.now()}|${"0".repeat(64)}|${"0".repeat(64)}|30|${COIN.symbol}${"0".repeat(32)}|`;
+  const stats = request(`${node}/stats`, undefined, 8000).catch(() => null);
+  console.log(`\nSpeed test, ${seconds} seconds. Nothing is mined and nothing is sent.`);
+  let hashrate = 0;
+  if (card) {
+    console.log(`Graphics card: ${card.name}${power < 100 ? `, held to ${power}% of its time` : ""}`);
+    let batch = 1 << 18;
+    let nonce = GPU_NONCE_MIN;
+    let counted = 0;
+    let measured = 0;
+    const began = Date.now();
+    let shown = began;
+    while (Date.now() - began < seconds * 1000) {
+      if (nonce + batch + 256 > GPU_NONCE_MAX) nonce = GPU_NONCE_MIN;
+      const start = Date.now();
+      const result = await withTimeout(card.search(prefix, nonce, batch, 256), CARD_ANSWER_MS);
+      const took = Date.now() - start;
+      if (took < 80 && batch < GPU_MAX_BATCH) batch = Math.min(GPU_MAX_BATCH, batch * 2);
+      else if (took > 300 && batch > 4096) batch /= 2;
+      const rest = gpuRestMs(took, power);
+      if (rest > 0) await sleep(rest);
+      nonce += result.searched;
+      // The first two seconds only warm the card up and find the right batch size.
+      if (Date.now() - began > 2000) {
+        counted += result.searched;
+        measured += took + rest;
+      }
+      if (Date.now() - shown > 3000 && measured > 0) {
+        shown = Date.now();
+        console.log(`  ${formatRate((counted / measured) * 1000)}`);
+      }
+    }
+    hashrate = measured > 0 ? (counted / measured) * 1000 : 0;
+    card.close();
+  } else {
+    const threads = Math.max(1, availableParallelism() - 1);
+    console.log(o.flags["cpu"] ? "Processor test." : "No graphics card available: testing the processor.");
+    const began = Date.now();
+    let counted = 0;
+    while (Date.now() - began < Math.min(seconds, 10) * 1000) {
+      mineChunk(prefix, GPU_NONCE_MIN + counted, 2000, 256);
+      counted += 2000;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const one = (counted / (Date.now() - began)) * 1000;
+    hashrate = one * threads;
+    console.log(`  ${formatRate(one)} per thread, ${threads} thread(s) used when mining`);
+  }
+  console.log(`\nSpeed: ${formatRate(hashrate)}`);
+  const net = await stats;
+  if (!net || !Number.isFinite(net.networkHashrate) || !isInt(net.blockReward)) {
+    console.log("The network could not be reached: no estimate of the earnings.");
+    return;
+  }
+  const solo = estimateMinerDay({ hashrate, networkHashrate: net.networkHashrate + hashrate, blockReward: net.blockReward, poolFeePct: 0 });
+  const pooled = estimateMinerDay({ hashrate, networkHashrate: net.networkHashrate + hashrate, blockReward: net.blockReward, poolFeePct: POOL_FEE_PCT });
+  console.log(`Network today: ${formatRate(net.networkHashrate)} · block reward ${net.blockReward} ${COIN.symbol}`);
+  if (solo !== null && pooled !== null) {
+    console.log(`Joining with this speed would bring, on average:`);
+    console.log(`  solo      about ${coins(solo)} ${COIN.symbol} a day (whole blocks, irregular)`);
+    console.log(`  the pool  about ${coins(pooled)} ${COIN.symbol} a day (after the ${POOL_FEE_PCT}% fee, steadier)`);
+    console.log("An estimate from today's network speed, not a promise: it falls when more miners join.");
   }
 }
 
@@ -995,13 +1296,12 @@ async function runMiner(o: Options) {
   if (!o.flags["cpu"]) {
     const power = Number(flag(o, "power", "100"));
     if (!Number.isFinite(power) || power < 10 || power > 100) throw new Error("--power is a percentage from 10 to 100.");
-    const choice = flag(o, "card", "fast");
-    if (choice !== "fast" && choice !== "eco") throw new Error("--card is fast (the most powerful card) or eco (the integrated or most economical one).");
-    const card = await createGpuMiner(choice === "eco" ? "low-power" : "high-performance");
+    const open = cardOpener(o);
+    const card = await open();
     if (card) {
       log(`Mining ${pool ? `in the pool ${pool}` : `solo on ${node}`} with the graphics card.`);
       log(`Earnings go to ${address}`);
-      return mineWithCard(card, node, pool, address, plain, power);
+      return mineWithCard(card, open, node, pool, address, plain, power);
     }
     log("No graphics card available: mining with the processor.");
   }
@@ -1309,6 +1609,7 @@ const HELP = `Brinkcoin (${COIN.symbol}) — node, wallet, miner and pool
   brinkcoin mine   --wallet <name or address> --cpu [--threads 4]
   brinkcoin mine   ... --power 60                             (the card works 60% of the time: cooler, quieter)
   brinkcoin mine   ... --card eco                             (the integrated or economical card; default: fast)
+  brinkcoin benchmark [--seconds 15] [--card eco] [--power 60] (speed test and earnings estimate; nothing is mined)
   brinkcoin mine   --wallet <name or address> --stratum stratum+tcp://127.0.0.1:3333
   brinkcoin stratum [--port 3333] [--bind 127.0.0.1] [--pool https://mybrinkcoin.com/api/public/pool]
                    [--tls-key private-key.pem --tls-cert certificate.pem]
@@ -1323,7 +1624,9 @@ const HELP = `Brinkcoin (${COIN.symbol}) — node, wallet, miner and pool
 
 Mining uses the graphics card (Nvidia, AMD or Intel) when there is one,
 otherwise the processor. Add --cpu to force the processor.
-The miner shows a live screen (speed, shares, balance); add --plain for a plain scrolling log.
+The miner shows a live screen (speed, shares, estimate, balance); add --plain for a plain scrolling log.
+On the live screen: P pauses or resumes, + and - change the card's power, Q stops with a summary.
+A card that stops answering is restarted by the miner itself.
 
 Without --node, the programs talk to the online node of the Brinkcoin site.
 Wallets are kept in the brinkcoin-data folder (or --data folder).`;
@@ -1357,6 +1660,7 @@ const MENU = `
   9. See all commands
   A. Ask Brink AI (paid in ${COIN.symbol})
   G. Lend my graphics card to Brink AI (earn ${COIN.symbol})
+  B. Test my card's speed (nothing is mined)
   0. Quit
 `;
 
@@ -1422,6 +1726,7 @@ async function runMenu() {
         console.log("To stop lending your card, close this window.");
         await runLend({ args: [name], flags: {} });
       }
+      else if (/^b$/i.test(choice)) await runBenchmark({ args: [], flags: {} });
       else console.log("Not understood: type one of the numbers in the menu.");
     } catch (error) {
       console.log(`\nError: ${error instanceof Error ? error.message : String(error)}`);
@@ -2487,7 +2792,7 @@ async function start() {
   const chosenNode = o.flags["node"]?.at(-1);
   if (chosenNode && chosenNode !== "true") DEFAULT_NODE = trimUrl(chosenNode);
   const usesOnlineNode =
-    ["wallet", "mine", "pool", "wallet-app", "rpc", "ai", "lend"].includes(command ?? "") || (command === undefined && process.stdin.isTTY);
+    ["wallet", "mine", "benchmark", "pool", "wallet-app", "rpc", "ai", "lend"].includes(command ?? "") || (command === undefined && process.stdin.isTTY);
   if (usesOnlineNode && !o.flags["node"]) await findOnlineNode();
   if (command === "wallet-app") {
     // A window when a browser can show it; the text menu on request.
@@ -2513,6 +2818,10 @@ async function start() {
   }
   else if (command === "wallet") runWallet(o).catch((error: Error) => fail(error.message));
   else if (command === "mine") runMiner(o).catch((error: Error) => fail(error.message));
+  else if (command === "benchmark") {
+    await runBenchmark(o).catch((error: Error) => fail(error.message));
+    process.exit(0);
+  }
   else if (command === "pool") runPool(o);
   else if (command === "rpc") runRpc(o).catch((error: Error) => fail(error.message));
   else if (command === "ai") runAi(o).catch((error: Error) => fail(error.message));
