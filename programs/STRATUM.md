@@ -17,7 +17,7 @@ No algorithm, chain, reward or payout rule changes. No getblocktemplate dependen
   Hash `prefix + decimal(nonceDigits)` using BrinkHash. Submit `nonceBase + nonceDigits`.
   Use ten decimal digits from 1000000000 through 9999999999; never reuse a nonce.
 - `mining.submit ["BRKaddress", "job-id", fullNonce]`: result is the canonical pool's
-  acceptance object, including `block` and `weight` where supplied. One request at a time.
+  acceptance object, including `block` and `weight` where supplied. Up to eight pending requests.
   Errors use `[code, message, null]`: 20 malformed/busy, 21 stale, 23 rejected, 24 unauthorized.
 
 Jobs come from the existing pool's verified candidate headers. The online pool

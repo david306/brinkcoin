@@ -18,6 +18,25 @@ async function until<T>(work: () => Promise<T>, valid: (v: T) => boolean): Promi
 }
 
 describe("BrinkHash Stratum network", () => {
+  it("credits overlapping shares instead of refusing the miner's concurrent requests", async () => {
+    let submitted = 0;
+    const server = await startStratumServer({ port: 0, pollMs: 20, pool: async (path) => {
+      if (path.startsWith("/job")) return original;
+      await new Promise((r) => setTimeout(r, 50)); submitted++;
+      return { ok: true, block: false, weight: 1 };
+    } });
+    const bridge = await startStratumBridge(`stratum+tcp://127.0.0.1:${server.port}`, address);
+    try {
+      await until(async () => (await fetch(bridge.url + "/job")).json(), (j) => j.id === original.id);
+      const answers = await Promise.all([1, 2, 3].map(async (nonce) => {
+        const r = await fetch(bridge.url + "/share", { method: "POST", body: JSON.stringify({ address, jobId: original.id, nonce }) });
+        return { status: r.status, body: await r.json() };
+      }));
+      expect(answers.map((a) => a.status)).toEqual([200, 200, 200]);
+      expect(answers.every((a) => a.body.ok === true)).toBe(true);
+      expect(submitted).toBe(3);
+    } finally { await bridge.close(); await server.close(); }
+  });
   it("subscribes, authorizes, delivers work, rejects duplicates/stale work and reconnects", async () => {
     let current = { ...original }, offline = false;
     const accepted = new Set<number>();

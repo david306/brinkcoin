@@ -48,7 +48,7 @@ export async function startStratumServer(opts: {
   const accept = (s: Socket) => {
     if (sockets.size >= 64) { s.destroy(); return; }
     sockets.add(s); s.setTimeout(120_000, () => s.destroy()); s.on("error", () => {});
-    let subscribed = false, address = "", job: StratumJob | null = null, checking = false, submitting = false;
+    let subscribed = false, address = "", job: StratumJob | null = null, checking = false, submitting = 0;
     const reply = (m: Message, result: unknown, error: unknown = null) => send(s, { id: m.id ?? null, result, error });
     const refresh = async () => {
       if (!address || !subscribed || checking || s.destroyed) return;
@@ -84,14 +84,15 @@ export async function startStratumServer(opts: {
           if (p[1] !== job.id) { reply(m, false, [21, "Stale job", null]); return; }
           const nonce = p[2];
           if (!Number.isSafeInteger(nonce) || typeof nonce !== "number" || nonce < 0) { reply(m, false, [20, "Invalid nonce", null]); return; }
-          if (submitting) { reply(m, false, [20, "Wait for the previous share result", null]); return; }
-          submitting = true;
+          if (submitting >= 8) { reply(m, false, [20, "Too many pending shares", null]); return; }
+          const submittedJob = job.id;
+          submitting++;
           try {
-            const result = await opts.pool("/share", { jobId: job.id, address, nonce });
+            const result = await opts.pool("/share", { jobId: submittedJob, address, nonce });
             reply(m, result);
-            if (result.block) { job = null; await refresh(); }
+            if (result.block && job?.id === submittedJob) { job = null; await refresh(); }
           } catch { reply(m, false, [23, "Share refused by the pool", null]); }
-          finally { submitting = false; }
+          finally { submitting--; }
         } else reply(m, null, [20, "Unsupported method", null]);
       })().catch(() => s.destroy());
     });
