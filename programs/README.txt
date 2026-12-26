@@ -40,6 +40,20 @@ program is not signed: click "More info", then "Run anyway".
 
 BEFORE YOU START
 ----------------
+VERSION 12: BRINKHASH STRATUM (OPT-IN)
+  The existing HTTP pool and solo modes are unchanged.
+  Start a gateway on this computer:
+    brinkcoin stratum
+  Connect your miner:
+    brinkcoin mine --wallet main --stratum stratum+tcp://127.0.0.1:3333
+  For other computers: --bind YOUR-LAN-IP. Never expose plain TCP to the internet.
+  TLS: brinkcoin stratum --tls-key private-key.pem --tls-cert certificate.pem
+  A public service needs a reachable address, firewall rules, a trusted certificate,
+  a supervisor on your computer, and backups. This is not deployed by the website.
+  See STRATUM.md for the BrinkHash extension. Bitcoin-only Stratum miners cannot
+  mine BrinkHash. The gateway forwards to the existing online pool, which verifies
+  shares, submits blocks and handles payouts; it has no private wallet key.
+
 The programs talk to the online node of the Brinkcoin site. If the site is
 not reachable they say so, stay open, and keep trying.
 

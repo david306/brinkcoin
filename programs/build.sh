@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-/tmp/brk}"
 mkdir -p "$out"
-cp programs/start/*.bat programs/start/*.sh programs/README.txt "$out/"
+cp programs/start/*.bat programs/start/*.sh programs/README.txt programs/STRATUM.md "$out/"
 bun build programs/brinkcoin.ts --target=node --outfile "$out/brinkcoin.mjs"
 if [ "${2:-}" = "all" ]; then
   deno compile -A --unstable-webgpu --no-check --target x86_64-pc-windows-msvc -o "$out/brinkcoin.exe" "$out/brinkcoin.mjs"

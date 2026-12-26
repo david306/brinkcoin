@@ -61,6 +61,7 @@ import { type GpuMiner, GPU_MAX_BATCH, createGpuMiner } from "../src/lib/gpu-min
 import { type Payout, POOL_PAYOUT_MIN, POOL_SLICE_STEP, computePayouts, settleOwed, nonceBase as sliceBase, pickSlice, shareTerms } from "../src/lib/pool";
 import { ONLINE_NODES } from "../src/lib/site";
 import { WALLET_PAGE } from "./wallet-page";
+import { startStratumBridge, startStratumServer } from "./stratum";
 
 // The online node hosted by the Brinkcoin site (reachable once the site is published).
 let DEFAULT_NODE: string = ONLINE_NODES[0];
@@ -977,8 +978,14 @@ async function runMiner(o: Options) {
   const node = trimUrl(flag(o, "node", DEFAULT_NODE));
   // A bare --pool means the online pool hosted by the Brinkcoin site.
   const poolFlag = o.flags["pool"]?.at(-1);
-  const pool = poolFlag ? trimUrl(poolFlag === "true" ? `${node}/pool` : poolFlag) : null;
+  let pool = poolFlag ? trimUrl(poolFlag === "true" ? `${node}/pool` : poolFlag) : null;
   const address = resolveAddress(dir, o.flags["wallet"]?.at(-1));
+  const stratum = o.flags["stratum"]?.at(-1);
+  if (stratum) {
+    if (poolFlag) throw new Error("Choose --pool or --stratum, not both.");
+    pool = (await startStratumBridge(stratum, address)).url;
+    log(`Stratum: ${stratum} · BrinkHash`);
+  }
   const plain = flag(o, "plain", "") === "true";
   keepChainCopy(dir, node);
   if (!o.flags["cpu"]) {
@@ -1292,6 +1299,9 @@ const HELP = `Brinkcoin (${COIN.symbol}) — node, wallet, miner and pool
   brinkcoin mine   --wallet <name or address>                 (solo)
   brinkcoin mine   --wallet <name or address> --pool http://address:8444
   brinkcoin mine   --wallet <name or address> --cpu [--threads 4]
+  brinkcoin mine   --wallet <name or address> --stratum stratum+tcp://127.0.0.1:3333
+  brinkcoin stratum [--port 3333] [--bind 127.0.0.1] [--pool https://mybrinkcoin.com/api/public/pool]
+                   [--tls-key private-key.pem --tls-cert certificate.pem]
   brinkcoin pool   [--port 8444] [--fee 2] [--node url]
   brinkcoin wallet-app [--text]                               (the wallet, in a window, also a node on port 8333; --text for the text menu, --no-node, --node-port)
   brinkcoin ai <name>                                         (your AI credit)
@@ -2478,6 +2488,17 @@ async function start() {
     process.exit(0);
   }
   if (command === "node") runNode(o);
+  else if (command === "stratum") {
+    const pool = trimUrl(flag(o, "pool", `${DEFAULT_NODE}/pool`));
+    const keyPath = o.flags["tls-key"]?.at(-1), certPath = o.flags["tls-cert"]?.at(-1);
+    if (!!keyPath !== !!certPath) throw new Error("TLS needs both --tls-key and --tls-cert.");
+    const port = Number(flag(o, "port", "3333"));
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid Stratum port.");
+    await startStratumServer({ port, host: flag(o, "bind", "127.0.0.1"), pool: (path, body) => request(pool + path, body),
+      ...(keyPath && certPath ? { tls: { key: readFileSync(keyPath, "utf8"), cert: readFileSync(certPath, "utf8") } } : {}) });
+    console.log(`BrinkHash Stratum on ${flag(o, "bind", "127.0.0.1")}:${port}. Pool: ${pool}`);
+    console.log("Only BrinkHash-adapted miners work. Public access needs firewall configuration and a trusted TLS certificate.");
+  }
   else if (command === "wallet") runWallet(o).catch((error: Error) => fail(error.message));
   else if (command === "mine") runMiner(o).catch((error: Error) => fail(error.message));
   else if (command === "pool") runPool(o);
