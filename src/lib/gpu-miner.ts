@@ -138,11 +138,14 @@ export type GpuMiner = {
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /** Returns null when the browser gives no access to a graphics card. */
-export async function createGpuMiner(): Promise<GpuMiner | null> {
+/** "low-power" asks for the integrated or most economical card instead of the fastest one. */
+export async function createGpuMiner(
+  preference: "high-performance" | "low-power" = "high-performance",
+): Promise<GpuMiner | null> {
   const gpu = (globalThis as any).navigator?.gpu;
   if (!gpu) return null;
   try {
-    const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
+    const adapter = await gpu.requestAdapter({ powerPreference: preference });
     if (!adapter) return null;
     const device = await adapter.requestDevice();
     const usage = (globalThis as any).GPUBufferUsage;

@@ -57,6 +57,7 @@ import {
 import { type AiTurn, type AiVia, AI_MAX_ANSWER, signAiRequest, signAiWork, trimHistory } from "../src/lib/ai";
 import { askAiMiners, streamAiAnswer } from "../src/lib/ai-client";
 import { GPU_NONCE_MAX, GPU_NONCE_MIN } from "../src/lib/gpu-job";
+import { gpuRestMs } from "../src/lib/gpu-job";
 import { type GpuMiner, GPU_MAX_BATCH, createGpuMiner } from "../src/lib/gpu-miner";
 import { type Payout, POOL_PAYOUT_MIN, POOL_SLICE_STEP, computePayouts, settleOwed, nonceBase as sliceBase, pickSlice, shareTerms } from "../src/lib/pool";
 import { ONLINE_NODES } from "../src/lib/site";
@@ -785,8 +786,8 @@ function shareSender(pool: string, address: string) {
 }
 
 /** Mines with the graphics card; every result is checked again on the processor before it is sent. */
-async function mineWithCard(card: GpuMiner, node: string, pool: string | null, address: string, plain: boolean) {
-  log(`Graphics card in use: ${card.name}`);
+async function mineWithCard(card: GpuMiner, node: string, pool: string | null, address: string, plain: boolean, power = 100) {
+  log(`Graphics card in use: ${card.name}${power < 100 ? `, held to ${power}% of its time` : ""}`);
   const earnings = earningsTracker(node, address);
   const sender = pool ? shareSender(pool, address) : null;
   let header: BlockHeader | null = null;
@@ -928,9 +929,12 @@ async function mineWithCard(card: GpuMiner, node: string, pool: string | null, a
       const took = Date.now() - began;
       if (took < 80 && batch < GPU_MAX_BATCH) batch *= 2;
       else if (took > 300 && batch > 4096) batch /= 2;
+      // Below full power the card rests after each batch; the speed shown includes the rest.
+      const rest = gpuRestMs(took, power);
+      if (rest > 0) await sleep(rest);
       hashes += result.searched;
       if (took > 0) {
-        const current = (result.searched / took) * 1000;
+        const current = (result.searched / (took + rest)) * 1000;
         rate = rate === 0 ? current : rate * 0.8 + current * 0.2;
       }
       // The work changed while the card was busy: these results belong to the old work.
@@ -989,11 +993,15 @@ async function runMiner(o: Options) {
   const plain = flag(o, "plain", "") === "true";
   keepChainCopy(dir, node);
   if (!o.flags["cpu"]) {
-    const card = await createGpuMiner();
+    const power = Number(flag(o, "power", "100"));
+    if (!Number.isFinite(power) || power < 10 || power > 100) throw new Error("--power is a percentage from 10 to 100.");
+    const choice = flag(o, "card", "fast");
+    if (choice !== "fast" && choice !== "eco") throw new Error("--card is fast (the most powerful card) or eco (the integrated or most economical one).");
+    const card = await createGpuMiner(choice === "eco" ? "low-power" : "high-performance");
     if (card) {
       log(`Mining ${pool ? `in the pool ${pool}` : `solo on ${node}`} with the graphics card.`);
       log(`Earnings go to ${address}`);
-      return mineWithCard(card, node, pool, address, plain);
+      return mineWithCard(card, node, pool, address, plain, power);
     }
     log("No graphics card available: mining with the processor.");
   }
@@ -1299,6 +1307,8 @@ const HELP = `Brinkcoin (${COIN.symbol}) — node, wallet, miner and pool
   brinkcoin mine   --wallet <name or address>                 (solo)
   brinkcoin mine   --wallet <name or address> --pool http://address:8444
   brinkcoin mine   --wallet <name or address> --cpu [--threads 4]
+  brinkcoin mine   ... --power 60                             (the card works 60% of the time: cooler, quieter)
+  brinkcoin mine   ... --card eco                             (the integrated or economical card; default: fast)
   brinkcoin mine   --wallet <name or address> --stratum stratum+tcp://127.0.0.1:3333
   brinkcoin stratum [--port 3333] [--bind 127.0.0.1] [--pool https://mybrinkcoin.com/api/public/pool]
                    [--tls-key private-key.pem --tls-cert certificate.pem]
@@ -1381,8 +1391,10 @@ async function runMenu() {
       if (choice === "0") return;
       else if (choice === "1" || choice === "2") {
         const name = await pick();
+        const typed = await ask("Graphics card power, 10 to 100 % (Enter = 100): ");
+        const power = Math.min(100, Math.max(10, Number(typed) || 100));
         console.log("To stop mining, close this window.");
-        await runMiner({ args: [], flags: choice === "1" ? { wallet: [name], pool: ["true"] } : { wallet: [name] } });
+        await runMiner({ args: [], flags: { wallet: [name], power: [String(power)], ...(choice === "1" ? { pool: ["true"] } : {}) } });
         // Mining goes on in the background: the menu must not come back over its messages.
         await new Promise(() => {});
       } else if (choice === "3") await wallet("list");

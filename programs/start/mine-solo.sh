@@ -4,6 +4,10 @@
 #    the wallet shows it under Receive).
 # 2. Save, then run:  ./mine-solo.sh
 ADDRESS="PUT-YOUR-BRK-ADDRESS-HERE"
+# Optional: POWER is how much of its time the graphics card works (10 to 100).
+# CARD is fast (most powerful card) or eco (integrated or economical card).
+POWER=100
+CARD=fast
 
 cd "$(dirname "$0")" || exit 1
 if [ "$ADDRESS" = "PUT-YOUR-BRK-ADDRESS-HERE" ]; then
@@ -11,4 +15,4 @@ if [ "$ADDRESS" = "PUT-YOUR-BRK-ADDRESS-HERE" ]; then
   echo "Open this file in a text editor and put your BRK address in place of PUT-YOUR-BRK-ADDRESS-HERE."
   exit 1
 fi
-exec ./brinkcoin mine --wallet "$ADDRESS"
+exec ./brinkcoin mine --wallet "$ADDRESS" --power "$POWER" --card "$CARD"

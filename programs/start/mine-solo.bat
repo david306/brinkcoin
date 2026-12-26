@@ -7,6 +7,10 @@ rem     It starts with BRK. The wallet shows it under Receive.
 rem  3. Save, then double-click this file to mine.
 rem ============================================================
 set ADDRESS=PUT-YOUR-BRK-ADDRESS-HERE
+rem  Optional: POWER is how much of its time the graphics card works (10 to 100).
+rem  CARD is fast (most powerful card) or eco (integrated or economical card).
+set POWER=100
+set CARD=fast
 
 cd /d "%~dp0"
 if "%ADDRESS%"=="PUT-YOUR-BRK-ADDRESS-HERE" (
@@ -15,5 +19,5 @@ if "%ADDRESS%"=="PUT-YOUR-BRK-ADDRESS-HERE" (
   pause
   exit /b 1
 )
-brinkcoin.exe mine --wallet %ADDRESS%
+brinkcoin.exe mine --wallet %ADDRESS% --power %POWER% --card %CARD%
 pause

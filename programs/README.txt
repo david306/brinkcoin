@@ -40,6 +40,14 @@ program is not signed: click "More info", then "Run anyway".
 
 BEFORE YOU START
 ----------------
+VERSION 14: GRAPHICS CARD SETTINGS
+  --power 60   the card works 60% of the time (10 to 100): cooler, quieter, slower.
+  --card eco   use the integrated or most economical card; --card fast (default)
+               uses the most powerful one.
+  In mine-pool.bat / mine-solo.bat (or .sh), edit the POWER and CARD lines.
+  The menu asks for the power before it starts mining.
+  One card mines at a time; several cards at once are not supported yet.
+
 VERSION 12: BRINKHASH STRATUM (OPT-IN)
   The existing HTTP pool and solo modes are unchanged.
   Start a gateway on this computer:

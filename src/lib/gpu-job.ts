@@ -70,6 +70,15 @@ function compress(state: Uint32Array, block: Uint32Array, offset: number) {
 /** What SHA-256 appends after a message of exactly 64 bytes. */
 const FINAL_PADDING = Uint32Array.from([0x80000000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 512]);
 
+/**
+ * The pause after a batch that makes the card work `power` percent of the time.
+ * Power is held between 10 and 100; anything unreadable means full power.
+ */
+export function gpuRestMs(workedMs: number, power: number): number {
+  const p = Number.isFinite(power) ? Math.min(100, Math.max(10, power)) : 100;
+  return Math.round((Math.max(0, workedMs) * (100 - p)) / p);
+}
+
 export function prepareGpuJob(prefix: string): GpuJob {
   const bytes = new TextEncoder().encode(prefix);
   const full = Math.floor(bytes.length / 64);
