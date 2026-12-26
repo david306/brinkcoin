@@ -1,7 +1,7 @@
 // BrinkHash extension of the Stratum V1 session methods, not Bitcoin header encoding.
 import { createServer as httpServer } from "node:http";
 import { createServer, connect, type Socket } from "node:net";
-import { connect as tlsConnect, createServer as tlsServer } from "node:tls";
+import { connect as tlsConnect, createServer as tlsServer, type Server as TlsServer } from "node:tls";
 import { randomBytes } from "node:crypto";
 
 export type StratumJob = {
@@ -43,10 +43,19 @@ function frames(s: Socket, receive: (m: Message) => void) {
 export async function startStratumServer(opts: {
   host?: string; port: number; pool: PoolCall; pollMs?: number;
   tls?: { key: string; cert: string };
+  /** Bounds for a public listener: all connections, connections from one address, time to authorize. */
+  maxConnections?: number; maxPerIp?: number; authorizeMs?: number;
 }) {
   const sockets = new Set<Socket>();
+  const perIp = new Map<string, number>();
+  const counts = { accepted: 0, refused: 0, turnedAway: 0 };
+  const maxConnections = opts.maxConnections ?? 64, maxPerIp = opts.maxPerIp ?? maxConnections;
   const accept = (s: Socket) => {
-    if (sockets.size >= 64) { s.destroy(); return; }
+    const ip = s.remoteAddress ?? "";
+    if (sockets.size >= maxConnections || (perIp.get(ip) ?? 0) >= maxPerIp) { counts.turnedAway++; s.destroy(); return; }
+    perIp.set(ip, (perIp.get(ip) ?? 0) + 1);
+    // A connection that never names a payout address must not hold a place.
+    const deadline = setTimeout(() => { if (!address) s.destroy(); }, opts.authorizeMs ?? 30_000);
     sockets.add(s); s.setTimeout(120_000, () => s.destroy()); s.on("error", () => {});
     let subscribed = false, address = "", job: StratumJob | null = null, checking = false, submitting = 0;
     const reply = (m: Message, result: unknown, error: unknown = null) => send(s, { id: m.id ?? null, result, error });
@@ -67,7 +76,11 @@ export async function startStratumServer(opts: {
       } finally { checking = false; }
     };
     const timer = setInterval(() => void refresh(), opts.pollMs ?? 3000);
-    s.once("close", () => { clearInterval(timer); sockets.delete(s); });
+    s.once("close", () => {
+      clearInterval(timer); clearTimeout(deadline); sockets.delete(s);
+      const left = (perIp.get(ip) ?? 1) - 1;
+      if (left > 0) perIp.set(ip, left); else perIp.delete(ip);
+    });
     frames(s, (m) => {
       void (async () => {
         const p = Array.isArray(m.params) ? m.params : [];
@@ -89,18 +102,46 @@ export async function startStratumServer(opts: {
           submitting++;
           try {
             const result = await opts.pool("/share", { jobId: submittedJob, address, nonce });
-            reply(m, result);
+            counts.accepted++; reply(m, result);
             if (result.block && job?.id === submittedJob) { job = null; await refresh(); }
-          } catch { reply(m, false, [23, "Share refused by the pool", null]); }
+          } catch { counts.refused++; reply(m, false, [23, "Share refused by the pool", null]); }
           finally { submitting--; }
         } else reply(m, null, [20, "Unsupported method", null]);
       })().catch(() => s.destroy());
     });
   };
-  const server = opts.tls ? tlsServer(opts.tls, accept) : createServer(accept);
+  const server = opts.tls ? tlsServer({ ...opts.tls, minVersion: "TLSv1.2" }, accept) : createServer(accept);
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(opts.port, opts.host ?? "127.0.0.1", () => { server.off("error", reject); resolve(); }); });
   return { server, port: (server.address() as { port: number }).port,
+    /** Swaps in a renewed certificate; connected miners keep working. */
+    reloadTls: (tls: { key: string; cert: string }) => { if (opts.tls) (server as TlsServer).setSecureContext(tls); },
+    stats: () => ({ connections: sockets.size, addresses: perIp.size, ...counts }),
     close: async () => { for (const s of sockets) s.destroy(); await new Promise<void>((r) => server.close(() => r())); } };
+}
+
+/** Asks a running server for work the way a miner would. Certificates are checked normally. */
+export function checkStratum(endpoint: string, address?: string, ca?: string) {
+  // A full Stratum link, or just host:port, which means an encrypted connection.
+  const parts = /^(?:stratum\+(ssl|tcp):\/\/)?([^:/\s]+):(\d{1,5})\/?$/.exec(endpoint);
+  if (!parts) throw new Error("Give the server as host:port, for example stratum.example.com:3333");
+  if (address !== undefined && !addressPattern.test(address)) throw new Error("Invalid BRK address");
+  const secure = parts[1] !== "tcp", host = parts[2] ?? "", target = { host, port: Number(parts[3]) };
+  const s: Socket = secure ? tlsConnect({ ...target, servername: host, ...(ca ? { ca } : {}) }) : connect(target);
+  return new Promise<{ secure: boolean; job: StratumJob | null }>((resolve, reject) => {
+    const timer = setTimeout(() => { s.destroy(); reject(new Error("No answer within 10 seconds")); }, 10_000);
+    const end = (settle: () => void) => { clearTimeout(timer); settle(); s.destroy(); };
+    s.once("error", (e: Error) => end(() => reject(e)));
+    s.once("close", () => end(() => reject(new Error("The server closed the connection"))));
+    s.once(secure ? "secureConnect" : "connect", () => send(s, { id: 1, method: "mining.subscribe", params: ["brinkcoin-check"] }));
+    frames(s, (m) => {
+      if (m.id === 1) {
+        if (m.error) end(() => reject(new Error("Subscription refused")));
+        else if (!address) end(() => resolve({ secure, job: null }));
+        else send(s, { id: 2, method: "mining.authorize", params: [address, "x"] });
+      } else if (m.id === 2 && m.result !== true) end(() => reject(new Error("Authorization refused")));
+      else if (m.method === "mining.notify") { const job = m.params?.[0]; if (jobValid(job)) end(() => resolve({ secure, job })); }
+    });
+  });
 }
 
 /** A private loopback adapter lets the unchanged GPU and CPU mining paths use Stratum. */

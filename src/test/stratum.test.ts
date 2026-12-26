@@ -1,8 +1,12 @@
 // @vitest-environment node
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { startStratumBridge, startStratumServer, type StratumJob } from "../../programs/stratum";
+import { checkStratum, startStratumBridge, startStratumServer, type StratumJob } from "../../programs/stratum";
 import { mineChunk } from "@/lib/chain";
 
 const address = "BRKd4f9d99824ca7042085796f8173b78ac";
@@ -92,5 +96,43 @@ describe("BrinkHash Stratum network", () => {
       s.write("x".repeat(20_000)); await closed;
       expect(calls).toBe(0);
     } finally { s.destroy(); await server.close(); }
+  });
+
+  it("limits connections from one address and drops a connection that never authorizes", async () => {
+    const server = await startStratumServer({ port: 0, maxPerIp: 2, authorizeMs: 80, pool: async () => original });
+    const open = () => new Promise<{ closed: Promise<void>; destroy(): void }>((resolve) => {
+      const s = connect(server.port, "127.0.0.1"); s.on("error", () => {});
+      const closed = new Promise<void>((r) => s.once("close", () => r()));
+      s.once("connect", () => resolve({ closed, destroy: () => s.destroy() }));
+    });
+    const first = await open(), second = await open(), third = await open();
+    try {
+      await third.closed;
+      expect(server.stats().turnedAway).toBe(1);
+      expect(server.stats().connections).toBe(2);
+      await Promise.all([first.closed, second.closed]);
+      const after = await until(async () => server.stats(), (v) => v.connections === 0);
+      expect(after.addresses).toBe(0);
+    } finally { first.destroy(); second.destroy(); third.destroy(); await server.close(); }
+  });
+
+  it("checks an encrypted server like a miner and picks up a renewed certificate", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "brk-stratum-"));
+    const make = (name: string) => {
+      execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost", "-keyout", join(dir, `${name}.key`), "-out", join(dir, `${name}.crt`)], { stdio: "ignore" });
+      return { key: readFileSync(join(dir, `${name}.key`), "utf8"), cert: readFileSync(join(dir, `${name}.crt`), "utf8") };
+    };
+    const one = make("one"), two = make("two");
+    const server = await startStratumServer({ port: 0, pollMs: 20, tls: one, pool: async () => original });
+    const target = `localhost:${server.port}`;
+    try {
+      expect(await checkStratum(target, undefined, one.cert)).toEqual({ secure: true, job: null });
+      expect((await checkStratum(target, address, one.cert)).job?.id).toBe(original.id);
+      await expect(checkStratum(target, address)).rejects.toThrow();
+      server.reloadTls(two);
+      await expect(checkStratum(target, address, one.cert)).rejects.toThrow();
+      expect((await checkStratum(target, address, two.cert)).secure).toBe(true);
+    } finally { await server.close(); }
   });
 });

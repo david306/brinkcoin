@@ -48,8 +48,9 @@ VERSION 12: BRINKHASH STRATUM (OPT-IN)
     brinkcoin mine --wallet main --stratum stratum+tcp://127.0.0.1:3333
   For other computers: --bind YOUR-LAN-IP. Never expose plain TCP to the internet.
   TLS: brinkcoin stratum --tls-key private-key.pem --tls-cert certificate.pem
-  A public service needs a reachable address, firewall rules, a trusted certificate,
-  a supervisor on your computer, and backups. This is not deployed by the website.
+  VERSION 13: a public server is a separate program, brinkcoin-stratum, in the
+  "Stratum server kit" on the Download page. It holds no wallet and no wallet key.
+  Its STRATUM-DEPLOY.md is the step-by-step procedure. Not deployed by the website.
   See STRATUM.md for the BrinkHash extension. Bitcoin-only Stratum miners cannot
   mine BrinkHash. The gateway forwards to the existing online pool, which verifies
   shares, submits blocks and handles payouts; it has no private wallet key.

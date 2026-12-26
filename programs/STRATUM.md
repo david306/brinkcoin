@@ -1,4 +1,4 @@
-# BrinkHash Stratum extension (version 12)
+# BrinkHash Stratum extension (version 13)
 
 This is a BrinkHash adaptation of Stratum V1's line-delimited JSON session methods.
 It is **not** compatible with Bitcoin's coinbase, extranonce, Merkle-branch or
@@ -40,5 +40,8 @@ On Linux, run as an unprivileged user under systemd with `Restart=on-failure`;
 on Windows, configure a supervised startup task for your chosen executable and
 restart policy. Back up the wallet's data folder separately and keep TLS keys private.
 The gateway has no persistent accounting to back up: the existing online pool owns it.
-Production exposure, certificates, external-network tests and supervisor installation
-must be completed on the owner's computer, not by publishing the website.
+A public server uses the separate `brinkcoin-stratum` program from the server kit on the
+Download page. It contains no wallet code, refuses to start next to a wallet, refuses
+plain TCP beyond its own computer, limits connections per internet address and loads
+renewed certificates by itself. Its STRATUM-DEPLOY.md is the step-by-step procedure.
+Publishing the website does not start a Stratum server.

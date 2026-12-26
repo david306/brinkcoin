@@ -1,0 +1,28 @@
+[Unit]
+Description=Brinkcoin public Stratum server (BrinkHash)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=brinkcoin-stratum
+Group=brinkcoin-stratum
+WorkingDirectory=/opt/brinkcoin-stratum
+ExecStart=/opt/brinkcoin-stratum/brinkcoin-stratum serve --port 3333 --tls-key /etc/brinkcoin-stratum/key.pem --tls-cert /etc/brinkcoin-stratum/cert.pem
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=8192
+
+# The server can read its own two certificate files and nothing personal.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
