@@ -100,12 +100,13 @@ In the menu:  1 = mine in the Brinkcoin pool,  2 = mine solo.
   https://mybrinkcoin.com/api/public/pool
 
 The program uses your graphics card (Nvidia, AMD or Intel) when your drivers
-are up to date. The first lines tell you what it uses:
-  "with the graphics card"                    -> all good
-  "No graphics card available: mining with the processor"
-                                              -> update your card's drivers
-Every 10 seconds it prints the speed, the shares the pool accepted and your
-balance, with what you earned since the program started.
+are up to date. The title of its live screen tells you what it uses:
+  "graphics card"                             -> all good
+  "processor"                                 -> update your card's drivers
+The live screen stays in place and refreshes every second: your speed with
+its recent curve, the shares the pool accepted, the blocks found and your
+balance, with what you earned since the program started. Add --plain to get
+a plain scrolling log instead (one line every 10 seconds).
 A fast card sends harder shares that count for more: fewer messages, same pay.
 To stop: close the window, or Ctrl + C.
 
@@ -117,6 +118,7 @@ On Windows commands start with  brinkcoin , on Linux with  ./brinkcoin
   brinkcoin mine --wallet main --pool        mine in the online pool
   brinkcoin mine --wallet main               mine solo
   brinkcoin mine --wallet main --cpu         force the processor
+  brinkcoin mine --wallet main --pool --plain   scrolling log, no live screen
 
   brinkcoin wallet new main
   brinkcoin wallet list

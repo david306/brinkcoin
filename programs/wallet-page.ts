@@ -57,8 +57,29 @@ ul.list li:first-child{border-top:0}
 .bubble{padding:10px 12px;border:1px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere}
 .bubble.me{align-self:flex-end;background:var(--bg);max-width:85%}
 .bubble.ai{border-left:4px solid var(--lime);max-width:95%}
+.card.top{background:radial-gradient(ellipse at top right,rgba(197,240,60,.09),transparent 60%),var(--card)}
+.balance{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,300px);gap:18px;align-items:end}
+.spark{width:100%;height:70px;display:block}
+.spark path.line{fill:none;stroke:var(--lime);stroke-width:2;vector-effect:non-scaling-stroke}
+.spark path.area{fill:rgba(197,240,60,.12)}
+.timer{margin:16px 0;border:1px solid var(--line);background:var(--card);padding:12px 14px}
+.timer .bar{height:6px;background:var(--bg);margin-top:8px}
+.timer .bar i{display:block;height:100%;width:0;background:var(--lime);transition:width 1s linear}
+.timer.late .bar i{background:#f0b23c}
+.grid4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);margin-bottom:16px}
+.grid4>div{background:var(--card);padding:12px;min-width:0}
+.grid4 b{display:block;font:500 18px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.filters{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.filters input{flex:1 1 180px;width:auto}
+.btn.sm[aria-pressed=true]{background:var(--lime);color:var(--ink);border-color:var(--lime)}
+.toast{position:fixed;right:20px;bottom:20px;max-width:340px;background:var(--lime);color:var(--ink);padding:14px 18px;font-weight:600;box-shadow:0 10px 40px rgba(0,0,0,.5);animation:rise .35s ease-out}
+.copyrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center}
+@keyframes rise{from{transform:translateY(20px);opacity:0}}
+@keyframes glow{from{text-shadow:0 0 28px rgba(197,240,60,.9)}to{text-shadow:none}}
+.big.up{animation:glow 1.6s ease-out}
+@media (prefers-reduced-motion:reduce){.toast,.big.up{animation:none}.timer .bar i{transition:none}}
 [hidden]{display:none!important}
-@media (max-width:720px){.shell{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line)}nav{display:flex;flex-wrap:wrap}nav button{width:auto;border-left:0;border-bottom:3px solid transparent}nav button[aria-current=page]{border-bottom-color:var(--lime)}.status{margin-top:8px}.grid3{grid-template-columns:1fr}main{padding:18px}.big{font-size:34px}}
+@media (max-width:720px){.shell{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line)}nav{display:flex;flex-wrap:wrap}nav button{width:auto;border-left:0;border-bottom:3px solid transparent}nav button[aria-current=page]{border-bottom-color:var(--lime)}.status{margin-top:8px}.grid3,.grid4,.balance{grid-template-columns:1fr}main{padding:18px}.big{font-size:34px}}
 </style>
 </head>
 <body>
@@ -85,11 +106,21 @@ ul.list li:first-child{border-top:0}
     <p class="lead">Wallet <b id="h-name"></b></p>
     <div class="card top">
       <h2>Balance</h2>
-      <div class="big"><span id="h-balance">…</span> BRK</div>
-      <p class="dim small" id="h-spendable"></p>
+      <div class="balance">
+        <div><div class="big" id="h-big"><span id="h-balance">…</span> BRK</div>
+        <p class="dim small" id="h-spendable"></p></div>
+        <div id="h-chart" hidden><svg class="spark" viewBox="0 0 300 70" preserveAspectRatio="none" role="img" aria-label="Balance over the latest activity"><path class="area" id="h-area"/><path class="line" id="h-line"/></svg><p class="dim small" style="margin:4px 0 0">Balance over your latest activity</p></div>
+      </div>
       <div class="actions"><button class="btn" data-go="send">Send</button><button class="btn ghost" data-go="receive">Receive</button></div>
     </div>
     <div class="msg" id="h-news" hidden></div>
+    <div class="timer" id="h-timer"><div class="row"><span>Next block <span class="dim small" id="h-next"></span></span><b class="mono" id="h-elapsed">…</b></div><div class="bar"><i id="h-bar"></i></div></div>
+    <div class="grid4">
+      <div><span class="dim small">Mined by this wallet</span><b id="t-mined">…</b></div>
+      <div><span class="dim small">Blocks found</span><b id="t-blocks">…</b></div>
+      <div><span class="dim small">Received</span><b id="t-received">…</b></div>
+      <div><span class="dim small">Sent, fees included</span><b id="t-sent">…</b></div>
+    </div>
     <div class="grid3" style="margin:16px 0">
       <div><span class="dim small">Block on this computer</span><b id="h-height">…</b></div>
       <div><span class="dim small">Network speed</span><b id="h-rate">…</b></div>
@@ -116,9 +147,9 @@ ul.list li:first-child{border-top:0}
     <div class="card" id="n-how">
       <h2>Addresses of this node</h2>
       <p class="dim small">For programs on this computer</p>
-      <p class="mono" id="n-local" style="overflow-wrap:anywhere"></p>
+      <div class="copyrow"><p class="mono" id="n-local" style="overflow-wrap:anywhere;margin:0"></p><button class="btn ghost sm" data-copy="n-local">Copy</button></div>
       <p class="dim small" style="margin-top:10px">For other computers on the same network</p>
-      <p class="mono" id="n-lan" style="overflow-wrap:anywhere"></p>
+      <div class="copyrow"><p class="mono" id="n-lan" style="overflow-wrap:anywhere;margin:0"></p><button class="btn ghost sm" data-copy="n-lan">Copy</button></div>
       <p class="dim small" style="margin-top:10px">Add <span class="mono">--node</span> and one of these addresses when starting a miner or another wallet to make it use this node. New blocks and transfers sent to this node are checked here, then passed on to the node it follows.</p>
     </div>
   </section>
@@ -158,7 +189,7 @@ ul.list li:first-child{border-top:0}
   <section id="activity" hidden>
     <h1>Activity</h1>
     <p class="lead">Every coin this wallet received or sent, newest first.</p>
-    <div class="card"><ul class="list" id="a-list"></ul><p class="dim small" id="a-more"></p></div>
+    <div class="card"><div class="filters" role="group" aria-label="Filter the activity"><button class="btn ghost sm" data-filter="all" aria-pressed="true">All</button><button class="btn ghost sm" data-filter="mined" aria-pressed="false">Mined</button><button class="btn ghost sm" data-filter="in" aria-pressed="false">Received</button><button class="btn ghost sm" data-filter="out" aria-pressed="false">Sent</button><input id="a-search" type="search" placeholder="Search a name, an address or a block" aria-label="Search the activity"></div><ul class="list" id="a-list"></ul><p class="dim small" id="a-more"></p></div>
     <div class="actions"><button class="btn ghost" id="a-export">Export to a file (opens in Excel)</button></div>
     <div class="msg" id="a-msg" hidden></div>
   </section>
@@ -222,7 +253,54 @@ const key = new URLSearchParams(location.search).get("k") || "";
 const $ = (id) => document.getElementById(id);
 const fmt = (n) => Number(n).toLocaleString("en-US");
 const short = (a) => a.length > 20 ? a.slice(0, 11) + "…" + a.slice(-4) : a;
-let state = null, history = [], turns = [];
+let state = null, turns = [], shown = null, filter = "all";
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/** Counts the balance up or down to its new value instead of jumping. */
+function count(to) {
+  const node = $("h-balance"), from = shown;
+  shown = to;
+  if (from === null || from === to || calm) { node.textContent = fmt(to); return; }
+  if (to > from) { const big = $("h-big"); big.classList.remove("up"); void big.offsetWidth; big.classList.add("up"); }
+  const began = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, (now - began) / 700);
+    if (shown !== to) return;
+    node.textContent = fmt(Math.round(from + (to - from) * (1 - Math.pow(1 - t, 3))));
+    if (t < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+function toast(text) {
+  const t = el("div", "toast", text); t.setAttribute("role", "status");
+  document.body.append(t); setTimeout(() => t.remove(), 7000);
+  if (document.hidden) { document.title = text + " — Brinkcoin Wallet"; }
+}
+addEventListener("focus", () => { document.title = "Brinkcoin Wallet"; });
+/** The balance after each confirmed entry, oldest first, rebuilt backwards from today's balance. */
+function chart(s) {
+  let bal = s.balance; const pts = [bal];
+  for (const e of s.history) { if (e.block === null) continue; bal += e.direction === "in" ? -e.amount : e.amount + e.fee; pts.push(Math.max(0, bal)); }
+  pts.reverse();
+  $("h-chart").hidden = pts.length < 3;
+  if (pts.length < 3) return;
+  const top = Math.max.apply(null, pts) || 1;
+  const d = pts.map((v, i) => (i ? "L" : "M") + (i / (pts.length - 1) * 300).toFixed(1) + "," + (66 - v / top * 60).toFixed(1)).join(" ");
+  $("h-line").setAttribute("d", d); $("h-area").setAttribute("d", d + " L300,70 L0,70 Z");
+}
+function tick() {
+  if (!state || !state.lastTime || state.height === 0) { $("h-elapsed").textContent = "…"; return; }
+  const ms = Math.max(0, Date.now() - state.lastTime), sec = Math.floor(ms / 1000), late = ms > state.blockMs;
+  $("h-elapsed").textContent = Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+  $("h-bar").style.width = Math.min(100, ms / state.blockMs * 100) + "%";
+  $("h-timer").classList.toggle("late", late);
+  $("h-next").textContent = late ? "· past the " + state.blockMs / 1000 + "-second target, it can land at any moment" : "· time since block " + fmt(state.height) + ", target " + state.blockMs / 1000 + " seconds";
+}
+function activity() {
+  const q = $("a-search").value.trim().toLowerCase();
+  const rows = state.history.filter((e) => (filter === "all" || (filter === "mined" ? e.mined : e.direction === filter && !e.mined)) && (!q || e.other.toLowerCase().includes(q) || String(e.block) === q.replace("#", "") || e.id.includes(q)));
+  fill($("a-list"), rows.map(entry), state.history.length ? "Nothing matches." : "No activity yet.");
+}
 
 async function api(path, body) {
   const res = await fetch("/api/" + path, {
@@ -255,7 +333,13 @@ function render() {
   $("dot").classList.toggle("ok", s.synced);
   $("sync").textContent = s.synced ? "In sync · block " + fmt(s.height) : "Block " + fmt(s.height) + " · the network cannot be reached right now";
   $("h-name").textContent = s.name;
-  $("h-balance").textContent = fmt(s.balance);
+  count(s.balance);
+  chart(s); tick();
+  $("t-mined").textContent = fmt(s.totals.mined) + " BRK";
+  $("t-blocks").textContent = fmt(s.totals.blocks);
+  $("t-received").textContent = fmt(s.totals.received) + " BRK";
+  $("t-sent").textContent = fmt(s.totals.sent) + " BRK";
+  if (s.news) toast(s.news);
   $("h-spendable").textContent = s.spendable !== s.balance ? fmt(s.spendable) + " BRK available; the rest is leaving in a transfer that waits for its block." : "";
   $("h-height").textContent = fmt(s.height);
   $("h-rate").textContent = s.network ? rate(s.network.hashrate) : "—";
@@ -273,7 +357,7 @@ function render() {
   $("s-can").textContent = "You can send up to " + fmt(Math.max(0, s.spendable - s.fee)) + " BRK.";
   $("r-address").textContent = s.address;
   fill($("h-latest"), s.history.slice(0, 5).map(entry), "Nothing yet. Mine a block or ask someone to send you BRK.");
-  fill($("a-list"), s.history.map(entry), "No activity yet.");
+  activity();
   $("a-more").textContent = s.historyTotal > s.history.length ? "Showing the latest " + s.history.length + " of " + s.historyTotal + ". The export holds them all." : "";
   const names = Object.keys(s.contacts).sort();
   const pick = $("s-contact"), chosen = pick.value;
@@ -357,6 +441,10 @@ $("i-form").onsubmit = async (e) => {
   $("i-ask").disabled = false; chat.scrollTop = chat.scrollHeight;
 };
 
+document.querySelectorAll("[data-filter]").forEach((b) => (b.onclick = () => { filter = b.dataset.filter; document.querySelectorAll("[data-filter]").forEach((o) => o.setAttribute("aria-pressed", String(o === b))); activity(); }));
+$("a-search").oninput = () => { if (state) activity(); };
+document.querySelectorAll("[data-copy]").forEach((b) => (b.onclick = async () => { try { await navigator.clipboard.writeText($(b.dataset.copy).textContent); b.textContent = "Copied"; } catch { b.textContent = "Select and copy"; } setTimeout(() => (b.textContent = "Copy"), 2000); }));
+setInterval(tick, 1000);
 show("home");
 refresh();
 setInterval(refresh, 5000);

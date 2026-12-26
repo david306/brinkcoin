@@ -32,6 +32,7 @@ import {
   AI_ADDRESS,
   COIN,
   FEE_FROM_HEIGHT,
+  TARGET_BLOCK_MS,
   TX_FEE,
   buildCandidate,
   checkBlock,
@@ -102,7 +103,69 @@ function parseArgs(argv: string[]): Options {
 
 const flag = (o: Options, name: string, fallback: string) => o.flags[name]?.at(-1) ?? fallback;
 const trimUrl = (url: string) => url.replace(/\/+$/, "");
-const log = (text: string) => console.log(`[${new Date().toLocaleTimeString("en-GB")}] ${text}`);
+/** The miner's live screen, when one is on: events go to its list instead of scrolling the window. */
+let screen: { event(line: string): void } | null = null;
+const log = (text: string) => {
+  const line = `[${new Date().toLocaleTimeString("en-GB")}] ${text}`;
+  if (screen) screen.event(line);
+  else console.log(line);
+};
+
+const SPARK = "▁▂▃▄▅▆▇█";
+/** Draws the latest speeds as a row of small bars. */
+function sparkline(values: number[]): string {
+  const top = Math.max(...values, 1);
+  return values.map((v) => SPARK[Math.min(SPARK.length - 1, Math.floor((v / top) * SPARK.length))] ?? " ").join("");
+}
+
+/**
+ * Turns the window into a screen redrawn in place once a second: speed, work and earnings stay
+ * visible instead of scrolling away. Only in a real window; --plain or a redirected output keeps
+ * the plain lines.
+ */
+function liveScreen(plain: boolean, title: string, rows: () => [string, string][], speed: () => number) {
+  if (plain || !process.stdout.isTTY) return;
+  const events: string[] = [];
+  const speeds: number[] = [];
+  const started = Date.now();
+  let best = 0;
+  const draw = () => {
+    const width = Math.max(40, Math.min(process.stdout.columns ?? 80, 100) - 1);
+    const rule = "─".repeat(width);
+    const up = Math.floor((Date.now() - started) / 1000);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const lines = [
+      `  ${title}`,
+      rule,
+      `  ${"Speed".padEnd(14)}${formatRate(speeds.at(-1) ?? 0)}   (best ${formatRate(best)})`,
+      `  ${"".padEnd(14)}${sparkline(speeds)}`,
+      ...rows().map(([name, value]) => `  ${name.padEnd(14)}${value}`),
+      `  ${"Running for".padEnd(14)}${pad(Math.floor(up / 3600))}:${pad(Math.floor(up / 60) % 60)}:${pad(up % 60)}`,
+      rule,
+      "  Latest events",
+      ...(events.length > 0 ? events : ["(nothing yet)"]).map((e) => `  ${e}`),
+      rule,
+      "  Close this window to stop. Start with --plain for a plain scrolling log.",
+    ];
+    // Each line is cut to the window and wiped to its end, then what is left below is cleared.
+    process.stdout.write(`\x1b[H${lines.map((l) => `${l.slice(0, width)}\x1b[K`).join("\n")}\n\x1b[J`);
+  };
+  screen = {
+    event(line) {
+      events.push(line);
+      if (events.length > 8) events.shift();
+      draw();
+    },
+  };
+  process.stdout.write("\x1b[2J");
+  setInterval(() => {
+    const now = speed();
+    best = Math.max(best, now);
+    speeds.push(now);
+    if (speeds.length > 40) speeds.shift();
+    draw();
+  }, 1000);
+}
 
 /** True while the menu is on screen: a mistake then goes back to the menu instead of closing the window. */
 let inMenu = false;
@@ -721,7 +784,7 @@ function shareSender(pool: string, address: string) {
 }
 
 /** Mines with the graphics card; every result is checked again on the processor before it is sent. */
-async function mineWithCard(card: GpuMiner, node: string, pool: string | null, address: string) {
+async function mineWithCard(card: GpuMiner, node: string, pool: string | null, address: string, plain: boolean) {
   log(`Graphics card in use: ${card.name}`);
   const earnings = earningsTracker(node, address);
   const sender = pool ? shareSender(pool, address) : null;
@@ -748,6 +811,22 @@ async function mineWithCard(card: GpuMiner, node: string, pool: string | null, a
   let blocks = 0;
   let rate = 0;
   let reportAt = Date.now();
+
+  liveScreen(
+    plain,
+    `BRINKCOIN MINER · graphics card · ${pool ? "pool" : "solo"}`,
+    () => [
+      ["Card", card.name],
+      [pool ? "Pool" : "Node", pool ?? node],
+      ["Difficulty", bits ? `${bits} bits${pool && target ? ` · your shares at ${target} bits` : ""}` : "waiting for work"],
+      sender
+        ? ["Shares", `${sender.stats.accepted} accepted · ${sender.stats.rejected} refused · ${sender.stats.blocks} blocks for the pool`]
+        : ["Blocks found", String(blocks)],
+      ["Wallet", earnings().replace(/^ · /, "") || "reading the balance..."],
+      ["Paying to", address],
+    ],
+    () => rate,
+  );
 
   /** Aims at about one share every five seconds. */
   const wantedExtra = () => {
@@ -880,7 +959,7 @@ async function mineWithCard(card: GpuMiner, node: string, pool: string | null, a
         const work = sender
           ? `shares ${sender.stats.accepted} accepted, ${sender.stats.rejected} refused · ${sender.stats.blocks} blocks for the pool`
           : `${blocks} blocks found`;
-        log(`${speed} · difficulty ${bits} bits · ${work}${earnings()}`);
+        if (!screen) log(`${speed} · difficulty ${bits} bits · ${work}${earnings()}`);
         hashes = 0;
         reportAt = Date.now();
       }
@@ -900,13 +979,14 @@ async function runMiner(o: Options) {
   const poolFlag = o.flags["pool"]?.at(-1);
   const pool = poolFlag ? trimUrl(poolFlag === "true" ? `${node}/pool` : poolFlag) : null;
   const address = resolveAddress(dir, o.flags["wallet"]?.at(-1));
+  const plain = flag(o, "plain", "") === "true";
   keepChainCopy(dir, node);
   if (!o.flags["cpu"]) {
     const card = await createGpuMiner();
     if (card) {
       log(`Mining ${pool ? `in the pool ${pool}` : `solo on ${node}`} with the graphics card.`);
       log(`Earnings go to ${address}`);
-      return mineWithCard(card, node, pool, address);
+      return mineWithCard(card, node, pool, address, plain);
     }
     log("No graphics card available: mining with the processor.");
   }
@@ -914,6 +994,8 @@ async function runMiner(o: Options) {
 
   let workers: Worker[] = [];
   let hashes = 0;
+  /** Hashes counted since the live screen last looked, one second ago. */
+  let second = 0;
   let found = 0;
   let onHit: (hit: Hit) => void = () => {};
 
@@ -929,7 +1011,10 @@ async function runMiner(o: Options) {
         workerData: { prefix, bits, start: base + i * step },
       });
       worker.on("message", (m: { hashes?: number; hit?: Hit }) => {
-        if (m.hashes) hashes += m.hashes;
+        if (m.hashes) {
+          hashes += m.hashes;
+          second += m.hashes;
+        }
         if (m.hit && workers.includes(worker)) onHit(m.hit);
       });
       worker.on("error", (error) => log(`A mining thread failed: ${error.message}`));
@@ -1001,8 +1086,24 @@ async function runMiner(o: Options) {
   }, pollMs(pool ?? node));
 
   const earnings = earningsTracker(node, address);
+  liveScreen(
+    plain,
+    `BRINKCOIN MINER · processor · ${pool ? "pool" : "solo"}`,
+    () => [
+      ["Threads", String(threads)],
+      [pool ? "Pool" : "Node", pool ?? node],
+      [pool ? "Shares" : "Blocks found", pool ? `${found} accepted` : String(found)],
+      ["Wallet", earnings().replace(/^ · /, "") || "reading the balance..."],
+      ["Paying to", address],
+    ],
+    () => {
+      const now = second;
+      second = 0;
+      return now;
+    },
+  );
   setInterval(() => {
-    log(`${formatRate(hashes / 10)} · ${found} ${pool ? "shares accepted" : "blocks found"}${earnings()}`);
+    if (!screen) log(`${formatRate(hashes / 10)} · ${found} ${pool ? "shares accepted" : "blocks found"}${earnings()}`);
     hashes = 0;
   }, 10_000);
 }
@@ -1202,6 +1303,7 @@ const HELP = `Brinkcoin (${COIN.symbol}) — node, wallet, miner and pool
 
 Mining uses the graphics card (Nvidia, AMD or Intel) when there is one,
 otherwise the processor. Add --cpu to force the processor.
+The miner shows a live screen (speed, shares, balance); add --plain for a plain scrolling log.
 
 Without --node, the programs talk to the online node of the Brinkcoin site.
 Wallets are kept in the brinkcoin-data folder (or --data folder).`;
@@ -1975,6 +2077,21 @@ async function runWalletWindow(o: Options) {
         node: served && { port: served.port, local: `http://127.0.0.1:${served.port}`, lan: served.lan(), answered: served.answered(), upstream: node },
         contacts: contacts.load(),
         wallets: Object.values(store.load()).map((w) => ({ name: w.name, address: w.address, balance: getBalance(chain, w.address) })),
+        // When the latest block was mined, for the "next block" timer of the window.
+        lastTime: tip().timestamp,
+        blockMs: TARGET_BLOCK_MS,
+        totals: entries.reduce(
+          (sum, e) => {
+            if (e.blockIndex === null) return sum;
+            if (e.direction === "out") sum.sent += e.tx.amount + e.tx.fee;
+            else if (e.tx.from === null) {
+              sum.mined += e.tx.amount;
+              sum.blocks++;
+            } else sum.received += e.tx.amount;
+            return sum;
+          },
+          { mined: 0, blocks: 0, received: 0, sent: 0 },
+        ),
         historyTotal: entries.length,
         history: entries.slice(0, 200).map((e) => ({
           id: e.tx.id,
@@ -1982,6 +2099,7 @@ async function runWalletWindow(o: Options) {
           amount: e.tx.amount,
           fee: e.direction === "out" ? e.tx.fee : 0,
           other: e.direction === "in" ? (e.tx.from === null ? "mining reward" : label(e.tx.from)) : label(e.tx.to),
+          mined: e.direction === "in" && e.tx.from === null,
           block: e.blockIndex,
           confirmations: e.blockIndex === null ? 0 : tip().index - e.blockIndex + 1,
         })),
