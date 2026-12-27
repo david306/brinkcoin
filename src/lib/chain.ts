@@ -21,7 +21,7 @@ export const TARGET_BLOCK_MS = 60_000;
 export const RETARGET_INTERVAL = 3;
 export const MAX_TX_PER_BLOCK = 8;
 /** What a transfer costs its sender. The miner of the block that confirms it receives it. */
-export const TX_FEE = 10;
+export const TX_FEE = 1;
 /** The address Brink AI is paid at and pays miners from: transfers to or from it cost nothing. */
 export const AI_ADDRESS = "BRKafdb4bd7f9c003ffe25438b49b54001d";
 /** A pool share is this many bits easier to find than a block. */
@@ -407,4 +407,31 @@ export function validateChain(chain: readonly Block[]): (string | null)[] {
     results.push(reason);
   });
   return results;
+}
+
+// ---------- which chain a node keeps ----------
+
+/** The work one block stands for: the average number of tries its difficulty asks for. */
+export function blockWork(difficulty: number): bigint {
+  return 1n << BigInt(Math.max(0, Math.min(MAX_DIFFICULTY, Math.trunc(difficulty))));
+}
+
+/** The work of a run of blocks, added up. */
+export function chainWork(blocks: readonly Pick<Block, "difficulty">[]): bigint {
+  return blocks.reduce((sum, block) => sum + blockWork(block.difficulty), 0n);
+}
+
+/**
+ * Two branches leave the same block: a node moves to the other one only when it holds more work,
+ * never because it is longer or because someone says so. On a tie it stays where it is, unless
+ * the other branch is the one the main node keeps.
+ */
+export function shouldSwitchBranch(
+  current: readonly Pick<Block, "difficulty">[],
+  candidate: readonly Pick<Block, "difficulty">[],
+  tieGoesToCandidate = false,
+): boolean {
+  const ours = chainWork(current);
+  const theirs = chainWork(candidate);
+  return theirs > ours || (tieGoesToCandidate && theirs === ours && candidate.length > 0);
 }

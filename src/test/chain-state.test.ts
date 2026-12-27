@@ -82,7 +82,7 @@ describe("online node rules", { timeout: 120_000 }, () => {
     expect(checkTxOn(before, transfer, height)).toBeNull();
     expect(checkTxOn(before, signTx(miner, alice.address, 999, 10, 0), height)).toBe("Insufficient balance.");
     expect(checkTxOn(before, signTx(miner, alice.address, 10, 10, 1), height)).toBe("Wrong sequence number.");
-    expect(checkTxOn(before, signTx(miner, alice.address, 10, 9, 0), height)).toBe(FEE_TOO_LOW);
+    expect(checkTxOn(before, signTx(miner, alice.address, 10, 0, 0), height)).toBe(FEE_TOO_LOW);
     expect(checkTxOn(before, signTx(miner, AI_ADDRESS, 10, 0, 0), height)).toBeNull();
     expect(checkTxOn(before, { ...transfer, amount: 1 }, height)).toBe("Invalid signature.");
   });

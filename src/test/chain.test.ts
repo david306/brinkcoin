@@ -23,6 +23,9 @@ import {
   minFee,
   TX_FEE,
   requiredFee,
+  blockWork,
+  chainWork,
+  shouldSwitchBranch,
 } from "@/lib/chain";
 import { computeProfit } from "@/lib/profit";
 
@@ -72,22 +75,23 @@ describe("blockchain rules", { timeout: 120_000 }, () => {
     expect(validateChain(chain).every((r) => r === null)).toBe(true);
   });
 
-  it("charges 10 BRK for a transfer, and nothing to or from Brink AI", () => {
+  it("charges 1 BRK for a transfer, and nothing to or from Brink AI", () => {
     const miner = createWallet("Mineur");
     const alice = createWallet("Alice");
     const chain = [createGenesis()];
     chain.push(mine(chain, [], miner.address, chain[0]!.timestamp + 6000));
 
     const at = Math.max(2, FEE_FROM_HEIGHT);
-    expect(TX_FEE).toBe(10);
-    expect(checkNewTx(chain, [], signTx(miner, alice.address, 20, 9, 0), at)).toBe(FEE_TOO_LOW);
+    expect(TX_FEE).toBe(1);
     expect(checkNewTx(chain, [], signTx(miner, alice.address, 20, 0, 0), at)).toBe(FEE_TOO_LOW);
+    expect(checkNewTx(chain, [], signTx(miner, alice.address, 20, 1, 0), at)).toBeNull();
+    // Transfers signed by earlier versions, which paid 10, stay valid.
     expect(checkNewTx(chain, [], signTx(miner, alice.address, 20, 10, 0), at)).toBeNull();
     expect(checkNewTx(chain, [], signTx(miner, AI_ADDRESS, 20, 0, 0), at)).toBeNull();
     // Blocks mined before the rule keep their cheaper transfers.
     if (FEE_FROM_HEIGHT > 0) expect(minFee(miner.address, alice.address, FEE_FROM_HEIGHT - 1)).toBe(0);
-    expect(minFee(miner.address, alice.address, FEE_FROM_HEIGHT)).toBe(10);
-    expect(requiredFee(miner.address, alice.address)).toBe(10);
+    expect(minFee(miner.address, alice.address, FEE_FROM_HEIGHT)).toBe(1);
+    expect(requiredFee(miner.address, alice.address)).toBe(1);
     expect(requiredFee(miner.address, AI_ADDRESS)).toBe(0);
     expect(requiredFee(AI_ADDRESS, alice.address)).toBe(0);
   });
@@ -178,5 +182,26 @@ describe("network figures", () => {
     const blocks = [0, 60_000, 120_000].map((timestamp) => ({ timestamp, difficulty: 20 }));
     expect(networkHashrate(blocks)).toBeCloseTo((2 * 2 ** 20) / 120, 5);
     expect(networkHashrate(blocks.slice(0, 1))).toBe(0);
+  });
+});
+
+describe("which chain a node keeps", () => {
+  const run = (...bits: number[]) => bits.map((difficulty) => ({ difficulty }));
+
+  it("counts work as the tries each block asked for", () => {
+    expect(blockWork(10)).toBe(1024n);
+    expect(chainWork(run(10, 10, 11))).toBe(4096n);
+  });
+
+  it("keeps a short heavy branch over a long light one", () => {
+    expect(shouldSwitchBranch(run(20), run(10, 10, 10, 10))).toBe(false);
+    expect(shouldSwitchBranch(run(10, 10, 10, 10), run(20))).toBe(true);
+  });
+
+  it("stays put on a tie, except towards the main node", () => {
+    expect(shouldSwitchBranch(run(12), run(12))).toBe(false);
+    expect(shouldSwitchBranch(run(12), run(12), true)).toBe(true);
+    expect(shouldSwitchBranch(run(12), run(11), true)).toBe(false);
+    expect(shouldSwitchBranch([], [], true)).toBe(false);
   });
 });

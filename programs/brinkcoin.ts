@@ -36,6 +36,7 @@ import {
   TARGET_BLOCK_MS,
   TX_FEE,
   buildCandidate,
+  chainWork,
   checkBlock,
   checkNewTx,
   createGenesis,
@@ -51,6 +52,7 @@ import {
   nextDifficulty,
   requiredFee,
   shareDifficulty,
+  shouldSwitchBranch,
   signTx,
   txHistory,
   validateChain,
@@ -186,6 +188,9 @@ function fail(text: string): never {
   process.exit(1);
 }
 
+/** The other side gave no usable answer at all: it is off, unpublished or failing, not refusing. */
+class Unreachable extends Error {}
+
 /** timeoutMs 0 waits as long as the answer takes. */
 async function request(url: string, body?: unknown, timeoutMs = 15_000): Promise<any> {
   let res: Response;
@@ -197,10 +202,11 @@ async function request(url: string, body?: unknown, timeoutMs = 15_000): Promise
       ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
     });
   } catch {
-    throw new Error(`cannot reach ${url}`);
+    throw new Unreachable(`cannot reach ${url}`);
   }
   const data: any = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(data?.error ?? `answer ${res.status} from ${url}`);
+  if (!res.ok && (res.status >= 500 || typeof data?.error !== "string")) throw new Unreachable(`answer ${res.status} from ${url}`);
+  if (!res.ok) throw new Error(data.error);
   return data;
 }
 
@@ -1614,7 +1620,7 @@ const HELP = `Brinkcoin (${COIN.symbol}) — node, wallet, miner and pool
   brinkcoin stratum [--port 3333] [--bind 127.0.0.1] [--pool https://mybrinkcoin.com/api/public/pool]
                    [--tls-key private-key.pem --tls-cert certificate.pem]
   brinkcoin pool   [--port 8444] [--fee 2] [--node url]
-  brinkcoin wallet-app [--text]                               (the wallet, in a window, also a node on port 8333; --text for the text menu, --no-node, --node-port)
+  brinkcoin wallet-app [--text]                               (the wallet, in a window, also a node on port 8333; --text for the text menu, --no-node, --node-port, --peer http://other-node:8333)
   brinkcoin ai <name>                                         (your AI credit)
   brinkcoin ai <name> topup <amount>                          (move BRK to your AI credit)
   brinkcoin ai <name> ask "your question" [--miners]          (one answer from Brink AI)
@@ -1746,7 +1752,30 @@ const LOCK_STALE_MS = 25_000;
  * each one checked before it is kept. When several Brinkcoin programs are open on this computer,
  * one of them downloads and the others read the same file.
  */
-function openChainCopy(dir: string, node: string, quiet = false) {
+type PeerNote = {
+  url: string;
+  /** The node this copy follows first; the others are extra nodes the user added. */
+  main: boolean;
+  state: "in sync" | "behind" | "other branch" | "unreachable" | "refused";
+  height: number | null;
+  note: string;
+  at: number;
+};
+/** Another Brinkcoin program on this computer is the one writing the chain copy. */
+const NOT_WRITER = "another Brinkcoin program on this computer is writing the chain copy";
+/** How many blocks a node hands to a node that is behind, each time it looks. */
+const PUSH_BLOCKS = 30;
+
+/**
+ * options.primary: this program is a node, so it is the one that writes the copy when a miner is
+ * open too. options.peers: other nodes to compare with, besides the main one.
+ */
+function openChainCopy(
+  dir: string,
+  node: string,
+  quiet = false,
+  options: { primary?: boolean; peers?: () => string[] } = {},
+) {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, "chain.jsonl");
   const lockFile = join(dir, "chain.lock");
@@ -1817,11 +1846,11 @@ function openChainCopy(dir: string, node: string, quiet = false) {
     }
   };
   const hold = (): boolean => {
-    const stamp = `${process.pid} ${Date.now()}`;
+    const stamp = `${process.pid} ${Date.now()}${options.primary ? " node" : ""}`;
     const owner = () => {
       try {
-        const [pid, at] = readFileSync(lockFile, "utf8").split(" ");
-        return { pid: Number(pid), at: Number(at) };
+        const [pid, at, role] = readFileSync(lockFile, "utf8").split(" ");
+        return { pid: Number(pid), at: Number(at), node: role === "node" };
       } catch {
         return null;
       }
@@ -1838,7 +1867,9 @@ function openChainCopy(dir: string, node: string, quiet = false) {
         holder = true;
       } catch {
         const current = owner();
-        if (!current || current.pid === process.pid || !(Date.now() - current.at < LOCK_STALE_MS) || gone(current.pid)) {
+        // A node takes the writing over from a miner: the miner may be following this very node.
+        const yields = options.primary === true && !current?.node;
+        if (!current || yields || current.pid === process.pid || !(Date.now() - current.at < LOCK_STALE_MS) || gone(current.pid)) {
           writeFileSync(lockFile, stamp);
           holder = owner()?.pid === process.pid;
         }
@@ -1878,8 +1909,114 @@ function openChainCopy(dir: string, node: string, quiet = false) {
 
   let synced = false;
   let running: Promise<boolean> | null = null;
+  const notes = new Map<string, PeerNote>();
+  const LOST = new Error(NOT_WRITER);
+  /** Stops the work in hand when another program took the writing over. */
+  const own = () => {
+    if (!hold()) throw LOST;
+  };
+  const append = (blocks: readonly Block[]) => {
+    const text = blocks.map(line).join("");
+    appendFileSync(file, text);
+    offset += Buffer.byteLength(text);
+  };
+  const sources = () => [node, ...(options.peers?.() ?? []).filter((url) => url !== node)];
 
-  /** Downloads the blocks this computer does not have yet and checks each one before keeping it. */
+  /** Every block of a node from a given number up to its latest one. */
+  const blocksFrom = async (source: string, from: number, upTo: number) => {
+    const blocks: Block[] = [];
+    while (from + blocks.length <= upTo) {
+      const page: unknown = await request(`${source}/chain?from=${from + blocks.length}`);
+      if (!Array.isArray(page) || !page.every(isBlock)) throw new Error("unreadable blocks");
+      if (page.length === 0) break;
+      blocks.push(...page);
+    }
+    return blocks;
+  };
+
+  /**
+   * The node holds a branch this copy does not continue. Its blocks are checked one by one from
+   * the last block both share, and the copy moves over only when that branch holds more work.
+   */
+  const weigh = async (source: string, height: number, main: boolean, tell: (text: string) => void): Promise<PeerNote["state"]> => {
+    for (let back = 20; ; back *= 4) {
+      const from = Math.max(0, Math.min(tip().index, height) - back);
+      const theirs = await blocksFrom(source, from, height);
+      own();
+      if (theirs[0]?.index !== from) throw new Error("unreadable blocks");
+      if (theirs[0].hash !== chain[from]?.hash) {
+        if (from === 0) throw new Error("it keeps another chain, not Brinkcoin's");
+        continue;
+      }
+      let fork = from;
+      while (fork <= tip().index && theirs[fork - from]?.hash === chain[fork]?.hash) fork++;
+      const branch = theirs.slice(fork - from);
+      if (branch.length === 0) return "behind";
+      const candidate = chain.slice(0, fork);
+      for (const block of branch) {
+        const reason = checkBlock(candidate, block) ?? checkTime(candidate[candidate.length - 1], block);
+        if (reason) throw new Error(`block #${block.index} of its branch refused (${reason})`);
+        candidate.push(block);
+      }
+      if (!shouldSwitchBranch(chain.slice(fork), branch, main)) return "other branch";
+      const dropped = chain.length - fork;
+      chain = candidate;
+      rewrite();
+      if (dropped > 0) tell(`Moved to the branch with more work: the last ${dropped} block${dropped > 1 ? "s" : ""} replaced.`);
+      return "in sync";
+    }
+  };
+
+  /** Takes from one node what this copy lacks; says where that node stands. */
+  const pull = async (source: string, main: boolean, tell: (text: string) => void, progress: boolean): Promise<Pick<PeerNote, "state" | "height" | "note">> => {
+    const info = await request(`${source}/info`, undefined, 10_000);
+    if (!isInt(info?.height) || !isStr(info?.lastHash)) throw new Error("unreadable answer from the node");
+    const height: number = info.height;
+    const same = () => chain[height]?.hash === info.lastHash;
+    let forked = false;
+    let added = 0;
+    // The node continues this copy: its new blocks are checked and kept one by one.
+    while (tip().index < height && !forked) {
+      const page: unknown = await request(`${source}/chain?from=${tip().index + 1}`);
+      own();
+      if (!Array.isArray(page) || page.length === 0 || !page.every(isBlock)) throw new Error("unreadable blocks");
+      const fresh: Block[] = [];
+      for (const block of page) {
+        if (block.index <= tip().index) {
+          if (chain[block.index]?.hash === block.hash) continue;
+          forked = true;
+          break;
+        }
+        if (block.index === tip().index + 1 && block.prevHash !== tip().hash) {
+          forked = true;
+          break;
+        }
+        const reason = checkBlock(chain, block) ?? checkTime(tip(), block);
+        if (reason) throw new Error(`block #${block.index} refused (${reason})`);
+        chain.push(block);
+        fresh.push(block);
+      }
+      if (fresh.length > 0) append(fresh);
+      added += fresh.length;
+      if (progress) process.stdout.write(`\rSyncing: block ${tip().index} of ${height}   `);
+      if (fresh.length === 0 && !forked) break;
+    }
+    if (added > 0 && progress) process.stdout.write("\n");
+    if (!forked && same()) {
+      if (tip().index === height) return { state: "in sync", height, note: "" };
+      // The node is behind on the same chain: a node hands it the blocks it lacks.
+      let sent = 0;
+      if (options.primary) {
+        for (let i = height + 1; i <= tip().index && sent < PUSH_BLOCKS; i++, sent++) await request(`${source}/block`, chain[i]);
+      }
+      const left = tip().index - height - sent;
+      return { state: left > 0 ? "behind" : "in sync", height: height + sent, note: sent > 0 ? `${sent} block${sent > 1 ? "s" : ""} handed over` : "" };
+    }
+    const state = await weigh(source, height, main, tell);
+    return { state, height, note: state === "other branch" ? "its branch holds less work than this copy" : "" };
+  };
+
+  /** Compares this copy with every node it knows, the main one first. */
   const run = async (silent: boolean): Promise<boolean> => {
     const tell = (text: string) => {
       if (!silent) say(text);
@@ -1894,57 +2031,32 @@ function openChainCopy(dir: string, node: string, quiet = false) {
         return synced;
       }
       // Whatever is in the file after the last good block is cut off before anything is added.
-      readNew();
+      if (!readNew()) reload();
       if (existsSync(file) && statSync(file).size !== offset) truncateSync(file, offset);
-      synced = false;
-      const info = await request(`${node}/info`);
-      if (!isInt(info?.height) || !isStr(info?.lastHash)) throw new Error("unreadable answer from the node");
-      let back = 20;
-      /** The node no longer has our last blocks: step back, a little at first, and download from there. */
-      const rewind = (count: number) => {
-        chain.length = Math.max(1, chain.length - count);
-        rewrite();
-        tell("The node's chain differs from this copy: replacing the last blocks.");
-      };
-      if (info.height < tip().index) rewind(tip().index - info.height);
-      let added = 0;
-      while (tip().index < info.height || (tip().index === info.height && info.lastHash !== tip().hash)) {
-        if (tip().index >= info.height) {
-          rewind(back);
-          back *= 4;
-          continue;
-        }
-        const page: unknown = await request(`${node}/chain?from=${tip().index + 1}`);
-        if (!Array.isArray(page) || page.length === 0 || !page.every(isBlock)) throw new Error("unreadable blocks");
-        let fresh = "";
-        for (const block of page) {
-          const reason = checkBlock(chain, block) ?? checkTime(tip(), block);
-          if (reason) {
-            const fork = block === page[0] && chain.length > 1 && block.index === tip().index + 1 && block.prevHash !== tip().hash;
-            if (!fork) throw new Error(`block #${block.index} refused (${reason})`);
-            rewind(back);
-            back *= 4;
-            break;
+      let reached = false;
+      for (const source of sources()) {
+        const main = source === node;
+        try {
+          const result = await pull(source, main, tell, main && !silent && !quiet);
+          notes.set(source, { url: source, main, ...result, at: Date.now() });
+          if (result.state !== "other branch") reached = true;
+        } catch (error) {
+          if (error === LOST) throw error;
+          const note = error instanceof Error ? error.message : String(error);
+          notes.set(source, { url: source, main, state: error instanceof Unreachable ? "unreachable" : "refused", height: notes.get(source)?.height ?? null, note, at: Date.now() });
+          if (main) {
+            tell(`\nCould not sync: ${note}`);
+            tell(`Keeping the copy on this computer (${tip().index} blocks).`);
           }
-          chain.push(block);
-          fresh += line(block);
-          added++;
         }
-        if (fresh) {
-          appendFileSync(file, fresh);
-          offset += Buffer.byteLength(fresh);
-        }
-        hold();
-        if (!silent && !quiet) process.stdout.write(`\rSyncing: block ${tip().index} of ${info.height}   `);
       }
-      if (added > 0 && !silent && !quiet) process.stdout.write("\n");
-      synced = true;
+      synced = reached;
       const gained = tip().index - before;
-      tell(`Blockchain up to date: ${tip().index} blocks verified${gained > 0 ? ` (${gained} new)` : ""}.`);
-    } catch (error) {
+      if (synced) tell(`Blockchain up to date: ${tip().index} blocks verified${gained > 0 ? ` (${gained} new)` : ""}.`);
+    } catch {
+      // Another program took the writing over in the middle: follow what it saves.
+      reload();
       synced = false;
-      tell(`\nCould not sync: ${error instanceof Error ? error.message : String(error)}`);
-      tell(`Keeping the copy on this computer (${tip().index} blocks).`);
     }
     return synced;
   };
@@ -1961,7 +2073,22 @@ function openChainCopy(dir: string, node: string, quiet = false) {
     const list: unknown = await request(`${node}/pending`).catch(() => []);
     return Array.isArray(list) ? list.filter(isTx) : [];
   };
-  return { chain: () => chain, tip, sync, keep, waiting, isSynced: () => synced };
+  /** A node adds a block it was handed: null when kept, "known", or why it is refused. */
+  const accept = (block: Block): string | null => {
+    if (!hold()) return NOT_WRITER;
+    if (!readNew()) reload();
+    if (existsSync(file) && statSync(file).size !== offset) truncateSync(file, offset);
+    if (block.index <= tip().index) {
+      return chain[block.index]?.hash === block.hash ? "known" : "Another block already holds this place.";
+    }
+    const reason = checkBlock(chain, block) ?? checkTime(tip(), block);
+    if (reason) return reason;
+    chain.push(block);
+    append([block]);
+    return null;
+  };
+  const peers = (): PeerNote[] => sources().flatMap((url) => notes.get(url) ?? []);
+  return { chain: () => chain, tip, sync, keep, waiting, isSynced: () => synced, accept, peers, isWriter: () => holder };
 }
 
 /** How often an open program looks for new blocks. */
@@ -2198,6 +2325,25 @@ function openBrowser(url: string): boolean {
 
 const WALLET_NAME = /^[A-Za-z0-9_-]{1,30}$/;
 
+const MAX_PEERS = 8;
+/** The other nodes this node compares its chain with: the ones saved in the window plus any --peer given at launch. */
+function peerStore(dir: string, o: Options) {
+  const file = join(dir, "peers.json");
+  const given = (o.flags["peer"] ?? []).flatMap((list) => list.split(",")).map(trimUrl).filter((url) => /^https?:\/\//.test(url));
+  const saved = (): string[] => {
+    try {
+      const list: unknown = JSON.parse(readFileSync(file, "utf8"));
+      return Array.isArray(list) ? list.filter(isStr).slice(0, MAX_PEERS) : [];
+    } catch {
+      return [];
+    }
+  };
+  return {
+    load: () => [...new Set([...saved(), ...given])],
+    save: (list: string[]) => writeFileSync(file, JSON.stringify(list, null, 2)),
+  };
+}
+
 /** An open wallet looks for new blocks this often, so the node it runs stays close to the newest block. */
 const WALLET_NODE_SYNC_MS = 4000;
 
@@ -2212,9 +2358,17 @@ async function serveWalletNode(
   upstream: string,
   pending: () => Tx[],
   setPending: (list: Tx[]) => void,
+  /** Keeps a transfer on this node until the main node can be reached again. */
+  holdTx: (tx: Tx) => void,
+  others: () => string[],
 ) {
   const port = Number(flag(o, "node-port", "8333"));
   let answered = 0;
+  let kept = 0;
+  /** Hands a block or a transfer to the other nodes this one knows, without waiting for them. */
+  const relay = (path: string, body: unknown) => {
+    for (const url of others()) request(url + path, body, 8000).catch(() => {});
+  };
   const chain = () => copy.chain();
   const address = (url: URL) => {
     const value = url.searchParams.get("address") ?? "";
@@ -2229,8 +2383,9 @@ async function serveWalletNode(
       lastTime: copy.tip().timestamp,
       difficulty: nextDifficulty(chain()),
       pending: pending().length,
-      peers: [upstream],
+      peers: [upstream, ...others()],
       synced: copy.isSynced(),
+      work: chainWork(chain()).toString(),
     }),
     "GET /chain": (url) => {
       const from = Math.max(0, Number(url.searchParams.get("from")) || 0);
@@ -2254,9 +2409,17 @@ async function serveWalletNode(
       if (pending().some((tx) => tx.id === body.id)) return { ok: true, known: true };
       const reason = checkNewTx(chain(), pending(), body, copy.tip().index + 1);
       if (reason) throw new Error(reason);
-      const result = await request(`${upstream}/tx`, body);
-      setPending(await copy.waiting());
-      return result;
+      relay("/tx", body);
+      try {
+        const result = await request(`${upstream}/tx`, body);
+        setPending(await copy.waiting());
+        return result;
+      } catch (error) {
+        if (!(error instanceof Unreachable)) throw error;
+        // The main node is away: the transfer waits here and is offered to miners using this node.
+        holdTx(body);
+        return { ok: true, held: true };
+      }
     },
     "POST /block": async (_url, body) => {
       if (!isBlock(body)) throw new Error("malformed block");
@@ -2267,7 +2430,22 @@ async function serveWalletNode(
       }
       const reason = checkBlock(chain(), body) ?? checkTime(tip, body);
       if (reason) throw new Error(reason);
-      const result = await request(`${upstream}/block`, body);
+      // While the main node answers, it has the last word; when it is away, this node carries on alone.
+      let result: unknown = null;
+      let away = false;
+      try {
+        result = await request(`${upstream}/block`, body);
+      } catch (error) {
+        if (!(error instanceof Unreachable)) throw error;
+        away = true;
+      }
+      const local = copy.accept(body);
+      if (local === null) kept++;
+      if (away && local !== null && local !== "known") {
+        throw new Error(local === NOT_WRITER ? `The main node cannot be reached and ${NOT_WRITER}. Close the other program, or try again later.` : local);
+      }
+      relay("/block", body);
+      if (away) return { ok: true, height: body.index, held: true };
       await copy.sync(true);
       return result;
     },
@@ -2302,7 +2480,7 @@ async function serveWalletNode(
     }
     return null;
   };
-  return { port, lan, answered: () => answered };
+  return { port, lan, answered: () => answered, kept: () => kept };
 }
 
 /**
@@ -2316,7 +2494,9 @@ async function runWalletWindow(o: Options) {
   const node = trimUrl(flag(o, "node", DEFAULT_NODE));
   const store = walletStore(dir);
   const contacts = contactStore(dir);
-  const copy = openChainCopy(dir, node, true);
+  const nodeOff = flag(o, "no-node", "") === "true";
+  const peerList = peerStore(dir, o);
+  const copy = openChainCopy(dir, node, true, { primary: !nodeOff, peers: () => peerList.load().filter((url) => url !== node) });
   const { tip, sync, waiting } = copy;
 
   let name = Object.keys(store.load()).find((n) => n !== "pool") ?? "";
@@ -2348,8 +2528,21 @@ async function runWalletWindow(o: Options) {
   let news = "";
   let pending: Tx[] = [];
   let network: { hashrate: number; reward: number } | null = null;
+  /** Transfers handed to this node while the main node could not be reached. */
+  let held: Tx[] = [];
+  const withHeld = (remote: Tx[]) => {
+    const list = remote.slice();
+    held = held.filter((tx) => {
+      if (list.some((known) => known.id === tx.id)) return true;
+      if (checkNewTx(copy.chain(), list, tx, tip().index + 1) !== null) return false;
+      list.push(tx);
+      return true;
+    });
+    return list;
+  };
   const follow = async () => {
-    pending = await waiting();
+    for (const tx of held) await request(`${node}/tx`, tx).catch(() => {});
+    pending = withHeld(await waiting());
     const stats = await request(`${node}/stats`).catch(() => null);
     if (stats) network = { hashrate: Number(stats.networkHashrate) || 0, reward: Number(stats.blockReward) || 0 };
     const now = getBalance(copy.chain(), mine().address);
@@ -2358,7 +2551,20 @@ async function runWalletWindow(o: Options) {
   };
   await follow();
   copy.keep(WALLET_NODE_SYNC_MS, () => void follow().catch(() => {}));
-  const served = flag(o, "no-node", "") === "true" ? null : await serveWalletNode(o, copy, node, () => pending, (list) => (pending = list));
+  const served = nodeOff
+    ? null
+    : await serveWalletNode(
+        o,
+        copy,
+        node,
+        () => pending,
+        (list) => (pending = withHeld(list)),
+        (tx) => {
+          if (!held.some((known) => known.id === tx.id)) held.push(tx);
+          pending = withHeld(pending);
+        },
+        () => peerList.load().filter((url) => url !== node),
+      );
 
   /** Builds the transfer the page asked for, checked against the copy of the chain. */
   const prepare = async (toInput: unknown, amountInput: unknown) => {
@@ -2401,7 +2607,18 @@ async function runWalletWindow(o: Options) {
         fee: TX_FEE,
         news: said,
         network,
-        node: served && { port: served.port, local: `http://127.0.0.1:${served.port}`, lan: served.lan(), answered: served.answered(), upstream: node },
+        node: served && {
+          port: served.port,
+          local: `http://127.0.0.1:${served.port}`,
+          lan: served.lan(),
+          answered: served.answered(),
+          upstream: node,
+          kept: served.kept(),
+          held: held.length,
+          writer: copy.isWriter(),
+          peers: copy.peers(),
+          saved: peerList.load(),
+        },
         contacts: contacts.load(),
         wallets: Object.values(store.load()).map((w) => ({ name: w.name, address: w.address, balance: getBalance(chain, w.address) })),
         // When the latest block was mined, for the "next block" timer of the window.
@@ -2438,9 +2655,54 @@ async function runWalletWindow(o: Options) {
     },
     "POST /api/send": async (body) => {
       const { tx, amount, fee } = await prepare(body?.to, body?.amount);
-      await request(`${node}/tx`, tx);
-      pending = await waiting();
+      try {
+        await request(`${node}/tx`, tx);
+      } catch (error) {
+        // The main node went away: this node keeps the transfer and hands it over later.
+        if (!served || !(error instanceof Unreachable)) throw error;
+        if (!held.some((known) => known.id === tx.id)) held.push(tx);
+      }
+      pending = withHeld(await waiting());
       return { id: tx.id, amount, fee };
+    },
+    "POST /api/peers": async (body) => {
+      const url = trimUrl(text(body?.url, "the address of a node").trim());
+      if (body?.remove === true) peerList.save(peerList.load().filter((known) => known !== url));
+      else {
+        if (!/^https?:\/\/[^\s/]+(\/\S*)?$/.test(url)) throw new Error("A node address starts with http:// or https://, like http://192.168.1.20:8333");
+        if (url === node) throw new Error("This wallet already follows that node.");
+        if (served && [`http://127.0.0.1:${served.port}`, `http://localhost:${served.port}`, served.lan()].includes(url)) throw new Error("That is this node's own address.");
+        const list = peerList.load();
+        if (list.includes(url)) throw new Error("That node is already in the list.");
+        if (list.length >= MAX_PEERS) throw new Error(`A node keeps up to ${MAX_PEERS} other nodes.`);
+        const info = await request(`${url}/info`, undefined, 8000).catch(() => null);
+        if (info?.coin?.symbol !== COIN.symbol || !isInt(info?.height)) throw new Error("No Brinkcoin node answers at that address. Check that it is open and that the address ends with its port.");
+        peerList.save([...list, url]);
+      }
+      void sync(true);
+      return { ok: true };
+    },
+    "GET /api/node/check": async () => {
+      if (!served) return { checks: [{ ok: false, text: "The node is off." }] };
+      const checks: { ok: boolean; text: string }[] = [];
+      const own = await request(`http://127.0.0.1:${served.port}/info`, undefined, 5000).catch(() => null);
+      checks.push(own?.height === tip().index ? { ok: true, text: `The node answers on port ${served.port} with block ${tip().index}.` } : { ok: false, text: `The node does not answer on port ${served.port}.` });
+      checks.push(copy.isWriter() ? { ok: true, text: "This program is the one keeping the chain copy on this computer." } : { ok: false, text: "Another Brinkcoin program is writing the chain copy; this node can read it but cannot add blocks by itself." });
+      await sync(true);
+      const main = await request(`${node}/info`, undefined, 10_000).catch(() => null);
+      if (!isInt(main?.height)) checks.push({ ok: false, text: `The main node (${node}) cannot be reached. This node keeps working with the copy it has.` });
+      else if (copy.chain()[main.height]?.hash !== main.lastHash) checks.push({ ok: false, text: `This node and the main node do not hold the same block ${main.height}.` });
+      else if (tip().index > main.height) checks.push({ ok: true, text: `This node is ${tip().index - main.height} block(s) ahead of the main node and is handing them over.` });
+      else checks.push({ ok: true, text: `Same latest block as the main node: ${main.height}.` });
+      const lan = served.lan();
+      if (lan) {
+        const reached = await request(`${lan}/info`, undefined, 5000).catch(() => null);
+        checks.push(isInt(reached?.height) ? { ok: true, text: `The network address ${lan} answers from this computer. From another computer, the firewall must also allow port ${served.port}.` } : { ok: false, text: `The network address ${lan} does not answer.` });
+      }
+      for (const peer of copy.peers().filter((note) => !note.main)) {
+        checks.push({ ok: peer.state === "in sync" || peer.state === "behind", text: `${peer.url}: ${peer.state}${peer.height === null ? "" : `, block ${peer.height}`}${peer.note ? ` (${peer.note})` : ""}.` });
+      }
+      return { checks };
     },
     "POST /api/contacts": (body) => {
       const who = text(body?.name, "a name").trim().slice(0, 40);

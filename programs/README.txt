@@ -106,8 +106,18 @@ To make a miner or another wallet use your node, add  --node  and that
 address, for example:
   brinkcoin mine --wallet main --node http://127.0.0.1:8333
 Blocks and transfers sent to your node are checked there, then passed on to
-the site's node, which still decides which block comes next. If the site
-cannot be reached, your node keeps serving the copy it has.
+the site's node and to the other nodes yours knows.
+  - If the site cannot be reached, your node carries on by itself: it keeps
+    the blocks a miner hands it and the transfers it receives, and hands
+    them to the site once it is back.
+  - Between two different chains, your node keeps the one that holds the
+    most mining work; it never drops blocks just because another node says
+    so. While the site answers, its choice still wins a tie.
+  - To exchange blocks directly with another open wallet, add its address
+    on the Node screen ("Add node"), or at launch:
+      brinkcoin-wallet --peer http://192.168.1.20:8333
+  - "Test my node" on the Node screen checks that the node answers, that it
+    holds the same latest block as the site, and what the other nodes say.
 Windows may ask whether the program may use the network: answer yes to let
 your other computers reach the node. Your keys never leave the wallet.
   brinkcoin-wallet --no-node          opens the wallet without the node
@@ -163,7 +173,7 @@ On Windows commands start with  brinkcoin , on Linux with  ./brinkcoin
   brinkcoin wallet show main                 shows the address and secret key
   brinkcoin wallet import name secret-key    reopens an existing wallet
 
-The last number of "send" is the amount. Every transfer costs a fee of 10 BRK
+The last number of "send" is the amount. Every transfer costs a fee of 1 BRK
 on top of the amount; it goes to the miner who confirms the transfer. Only
 transfers to or from Brink AI (your AI credit, section 7) are free. A transfer is
 confirmed in the next block, about a minute later.
@@ -176,7 +186,7 @@ On the computer that hosts the pool:
 
 It creates its "pool" wallet, listens on port 8444 and keeps 2% of each
 reward. A miner is paid once the pool owes them 100 BRK, in one transfer,
-minus the 10 BRK transfer fee. Each miner then runs:
+minus the 1 BRK transfer fee. Each miner then runs:
   brinkcoin mine --wallet main --pool http://pool-address:8444
 
 
@@ -201,7 +211,7 @@ fetches only the new blocks and stays in sync every 10 seconds.
 The user name and password are written in brinkcoin-data/rpc.json the first
 time (or choose them with --rpcuser and --rpcpassword).
 Amounts are whole BRK. Each address has its own balance; a payment leaves
-from the fullest address that covers it, plus the 10 BRK fee for the miner.
+from the fullest address that covers it, plus the 1 BRK fee for the miner.
 
 
 7. BRINK AI: AN ASSISTANT PAID IN BRK
@@ -253,7 +263,7 @@ THE RULES OF BRK
     (about one year): 499 BRK at block 525,600, 249 at block 1,051,200
   - 2,100,000,000 BRK is an upper limit, not an issuance target; this
     schedule creates fewer coins. Rewards round down to whole BRK
-  - a transfer costs 10 BRK on top of the amount, paid to the miner of the
+  - a transfer costs 1 BRK on top of the amount, paid to the miner of the
     block; transfers to or from Brink AI are free. The network requires
     this from block 300; this version already pays it
   - no coins created in advance

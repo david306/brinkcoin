@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { createWallet, importWallet, meetsDifficulty, mineShares } from "@/lib/chain";
+import { TX_FEE, createWallet, importWallet, meetsDifficulty, mineShares } from "@/lib/chain";
 import { POOL_FEE_PCT, POOL_OPERATIONS_FEE_PCT, POOL_OWNER_FEE_PCT, POOL_OWNER_ADDRESS, POOL_PAYOUT_MIN, accrueOwnerFee, computePayouts, settleOwed, nonceBase, pickSlice, poolShareBits, shareTerms } from "@/lib/pool";
 
 describe("mining pool", () => {
@@ -40,16 +40,16 @@ describe("mining pool", () => {
     expect(computePayouts(50, {}, 2)).toEqual({ payouts: [], kept: 50 });
   });
 
-  it("pays a miner once 100 BRK are owed, minus the 10 BRK transfer fee", () => {
+  it("pays a miner once 100 BRK are owed, minus the 1 BRK transfer fee", () => {
     expect(POOL_PAYOUT_MIN).toBe(100);
     const first = settleOwed({}, [
       { address: "a", shares: 9, amount: 880 },
       { address: "b", shares: 1, amount: 60 },
-    ], 10, 100);
-    expect(first.due).toEqual([{ address: "a", shares: 9, amount: 870 }]);
+    ], TX_FEE, 100);
+    expect(first.due).toEqual([{ address: "a", shares: 9, amount: 879 }]);
     expect(first.owed).toEqual({ b: { address: "b", shares: 1, amount: 60 } });
-    const second = settleOwed(first.owed, [{ address: "b", shares: 1, amount: 40 }], 10, 100);
-    expect(second.due).toEqual([{ address: "b", shares: 2, amount: 90 }]);
+    const second = settleOwed(first.owed, [{ address: "b", shares: 1, amount: 40 }], TX_FEE, 100);
+    expect(second.due).toEqual([{ address: "b", shares: 2, amount: 99 }]);
     expect(second.owed).toEqual({});
   });
 

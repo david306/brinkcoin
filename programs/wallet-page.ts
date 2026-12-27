@@ -52,6 +52,7 @@ ul.list li:first-child{border-top:0}
 .amt{font-family:var(--mono);white-space:nowrap}
 .in{color:var(--lime)}
 .cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+span.bad{color:var(--red)}
 .tag{font:12px var(--mono);border:1px solid var(--line);padding:1px 6px;color:var(--dim)}
 .chat{display:flex;flex-direction:column;gap:10px;max-height:46vh;overflow:auto;margin-bottom:12px}
 .bubble{padding:10px 12px;border:1px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere}
@@ -134,15 +135,27 @@ ul.list li:first-child{border-top:0}
 
   <section id="node" hidden>
     <h1>Node</h1>
-    <p class="lead">While this wallet is open, it is also a Brinkcoin node: it checks every block itself, keeps the whole blockchain on this computer and hands it to other Brinkcoin programs.</p>
+    <p class="lead">While this wallet is open, it is also a Brinkcoin node: it checks every block itself, keeps the whole blockchain on this computer and hands it to other Brinkcoin programs. If the Brinkcoin site cannot be reached, it carries on by itself and hands over what it kept once the site is back.</p>
     <div class="card top">
       <h2>Status</h2>
       <p id="n-status">…</p>
       <div class="grid3" style="margin-top:12px">
         <div><span class="dim small">Blocks verified here</span><b id="n-height">…</b></div>
         <div><span class="dim small">Requests answered</span><b id="n-answered">…</b></div>
-        <div><span class="dim small">Follows</span><b id="n-upstream" style="overflow-wrap:anywhere;font-size:13px">…</b></div>
+        <div><span class="dim small">Blocks added by this node</span><b id="n-kept">…</b></div>
       </div>
+      <p style="margin-top:14px"><button class="btn" id="n-test" type="button">Test my node</button></p>
+      <ul class="list" id="n-checks" hidden></ul>
+    </div>
+    <div class="card">
+      <h2>Nodes this one compares with</h2>
+      <p class="dim small">Your node keeps the chain that holds the most mining work, whoever sends it. Add the address of another open Brinkcoin wallet to exchange blocks with it directly.</p>
+      <ul class="list" id="n-peers"></ul>
+      <form id="n-form" class="copyrow" style="margin-top:12px">
+        <input id="n-peer" placeholder="http://192.168.1.20:8333" required style="flex:1;min-width:0">
+        <button class="btn sm">Add node</button>
+      </form>
+      <div class="msg" id="n-msg" hidden></div>
     </div>
     <div class="card" id="n-how">
       <h2>Addresses of this node</h2>
@@ -150,7 +163,7 @@ ul.list li:first-child{border-top:0}
       <div class="copyrow"><p class="mono" id="n-local" style="overflow-wrap:anywhere;margin:0"></p><button class="btn ghost sm" data-copy="n-local">Copy</button></div>
       <p class="dim small" style="margin-top:10px">For other computers on the same network</p>
       <div class="copyrow"><p class="mono" id="n-lan" style="overflow-wrap:anywhere;margin:0"></p><button class="btn ghost sm" data-copy="n-lan">Copy</button></div>
-      <p class="dim small" style="margin-top:10px">Add <span class="mono">--node</span> and one of these addresses when starting a miner or another wallet to make it use this node. New blocks and transfers sent to this node are checked here, then passed on to the node it follows.</p>
+      <p class="dim small" style="margin-top:10px">Add <span class="mono">--node</span> and one of these addresses when starting a miner or another wallet to make it use this node. New blocks and transfers sent to this node are checked here, then passed on to the other nodes.</p>
     </div>
   </section>
 
@@ -350,7 +363,15 @@ function render() {
   $("n-how").hidden = !nd;
   $("n-height").textContent = fmt(s.height);
   $("n-answered").textContent = nd ? fmt(nd.answered) : "—";
-  $("n-upstream").textContent = nd ? nd.upstream : "—";
+  $("n-kept").textContent = nd ? fmt(nd.kept) + (nd.held ? " · " + nd.held + " transfer(s) waiting here" : "") : "—";
+  const main = nd && nd.peers.find((p) => p.main);
+  if (nd && main && main.state !== "in sync") $("n-status").textContent = "On, port " + nd.port + " · " + (main.state === "unreachable" ? "working alone: the main node cannot be reached" : main.state === "behind" ? "ahead of the main node, handing its blocks over" : main.state === "other branch" ? "on a branch with more work than the main node's" : "the main node sent blocks this node refused");
+  if (nd) fill($("n-peers"), nd.peers.map((p) => {
+    const li = el("li"); const good = p.state === "in sync" || p.state === "behind";
+    li.append(el("b", "", p.main ? "Main node" : "Node"), el("span", "mono dim cut", p.url), el("span", good ? "small" : "small bad", p.state + (p.height === null ? "" : " · block " + fmt(p.height)) + (p.note ? " · " + p.note : "")));
+    if (!p.main && nd.saved.includes(p.url)) { const b = el("button", "btn ghost sm", "Remove"); b.onclick = () => act("n-msg", () => api("peers", { url: p.url, remove: true }), "Node removed."); li.append(b); }
+    return li;
+  }).concat(nd.saved.filter((u) => !nd.peers.some((p) => p.url === u)).map((u) => { const li = el("li"); li.append(el("b", "", "Node"), el("span", "mono dim cut", u), el("span", "small dim", "checking…")); return li; })), "No node yet.");
   $("n-local").textContent = nd ? nd.local : "";
   $("n-lan").textContent = nd ? (nd.lan || "No network address found on this computer.") : "";
   document.querySelectorAll(".f-fee").forEach((e) => (e.textContent = s.fee));
@@ -412,6 +433,13 @@ $("c-yes").onclick = async () => {
 };
 $("r-copy").onclick = async () => { try { await navigator.clipboard.writeText(state.address); $("r-copy").textContent = "Copied"; } catch { $("r-copy").textContent = "Select the address and copy it"; } setTimeout(() => ($("r-copy").textContent = "Copy the address"), 2000); };
 $("a-export").onclick = () => act("a-msg", () => api("export", {}), (o) => o.lines + " line(s) written to " + o.file);
+$("n-form").onsubmit = async (e) => { e.preventDefault(); if (await act("n-msg", () => api("peers", { url: $("n-peer").value.trim() }), "Node added.")) e.target.reset(); };
+$("n-test").onclick = async () => {
+  const b = $("n-test"); b.disabled = true; b.textContent = "Testing…";
+  try { const out = await api("node/check"); const list = $("n-checks"); list.hidden = false; fill(list, out.checks.map((c) => { const li = el("li"); li.style.display = "block"; li.append(el("span", c.ok ? "" : "bad", (c.ok ? "✓ " : "✗ ") + c.text)); return li; }), ""); }
+  catch (error) { toast(error.message); }
+  b.disabled = false; b.textContent = "Test my node";
+};
 $("k-form").onsubmit = async (e) => { e.preventDefault(); if (await act("k-msg", () => api("contacts", { name: $("k-name").value.trim(), address: $("k-address").value.trim() }), "Contact saved.")) e.target.reset(); };
 $("w-form").onsubmit = async (e) => { e.preventDefault(); $("w-key").hidden = true; if (await act("w-msg", () => api("wallet", { name: $("w-name").value.trim(), secret: $("w-secret").value.trim() }), (o) => "Wallet saved and in use. Address: " + o.address)) e.target.reset(); };
 $("w-backup").onclick = () => act("w-msg", () => api("backup", {}), (o) => "Backup written to " + o.file + ". Copy this file to a USB key or another safe place: whoever has it can spend your coins.");
