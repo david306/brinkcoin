@@ -67,6 +67,7 @@ import { type Payout, POOL_FEE_PCT, POOL_PAYOUT_MIN, POOL_SLICE_STEP, computePay
 import { ONLINE_NODES } from "../src/lib/site";
 import { WALLET_PAGE } from "./wallet-page";
 import { startStratumBridge, startStratumServer } from "./stratum";
+import { minerIdentity, minerStatisticsRows } from "./miner-display";
 
 // The online node hosted by the Brinkcoin site (reachable once the site is published).
 let DEFAULT_NODE: string = ONLINE_NODES[0];
@@ -110,7 +111,7 @@ function parseArgs(argv: string[]): Options {
 const flag = (o: Options, name: string, fallback: string) => o.flags[name]?.at(-1) ?? fallback;
 const trimUrl = (url: string) => url.replace(/\/+$/, "");
 /** The miner's live screen, when one is on: events go to its list instead of scrolling the window. */
-let screen: { event(line: string): void } | null = null;
+let screen: { event(line: string): void; refresh(): void } | null = null;
 const log = (text: string) => {
   const line = `[${new Date().toLocaleTimeString("en-GB")}] ${text}`;
   if (screen) screen.event(line);
@@ -163,6 +164,7 @@ function liveScreen(
     process.stdout.write(`\x1b[H${lines.map((l) => `${l.slice(0, width)}\x1b[K`).join("\n")}\n\x1b[J`);
   };
   screen = {
+    refresh: draw,
     event(line) {
       events.push(line);
       if (events.length > 8) events.shift();
@@ -760,7 +762,7 @@ type QueuedShare = { jobId: string; nonce: number; weight: number; tries: number
 /** Sends shares a few at a time and tries again when the pool cannot be reached. */
 function shareSender(pool: string, address: string) {
   const queue: QueuedShare[] = [];
-  const stats = { accepted: 0, rejected: 0, blocks: 0 };
+  const stats = { accepted: 0, rejected: 0, blocks: 0, weight: 0, failed: 0 };
   /** When each reason was last written, so the same refusal does not fill the screen. */
   const told = new Map<string, number>();
   let sending = 0;
@@ -771,14 +773,19 @@ function shareSender(pool: string, address: string) {
       sending++;
       request(`${pool}/share`, { jobId: share.jobId, address, nonce: share.nonce })
         .then((r) => {
-          stats.accepted += isInt(r?.weight) && r.weight > 0 ? r.weight : share.weight;
+          stats.accepted++;
+          stats.weight += isInt(r?.weight) && r.weight > 0 ? r.weight : share.weight;
           if (r?.block) {
             stats.blocks++;
             log("That share was a block: the pool is splitting the reward.");
           }
         })
         .catch((error: Error) => {
-          if (error.message.startsWith("cannot reach") && share.tries < 3) queue.push({ ...share, tries: share.tries + 1 });
+          if (error instanceof Unreachable && share.tries < 3) queue.push({ ...share, tries: share.tries + 1 });
+          else if (error instanceof Unreachable) {
+            stats.failed++;
+            log("No pool reply after retries: share delivery unconfirmed, not counted as refused.");
+          }
           else {
             stats.rejected++;
             const reason = error.message.replace(/\.$/, "");
@@ -865,7 +872,7 @@ function outlookTracker(node: string, pool: string | null, address: string) {
   };
 }
 
-type MinerKey = "pause" | "up" | "down" | "quit";
+type MinerKey = "pause" | "up" | "down" | "quit" | "statistics";
 
 /** Listens to single keys while the live screen is on. False when the keyboard cannot be read that way. */
 function minerKeys(onKey: (key: MinerKey) => void): boolean {
@@ -882,6 +889,7 @@ function minerKeys(onKey: (key: MinerKey) => void): boolean {
       else if (typed === "+" || typed === "=") onKey("up");
       else if (typed === "-" || typed === "_") onKey("down");
       else if (typed === "q") onKey("quit");
+      else if (typed === "s") onKey("statistics");
     });
     return true;
   } catch {
@@ -916,6 +924,7 @@ async function mineWithCard(
   address: string,
   plain: boolean,
   power = 100,
+  worker = "rig-1",
 ) {
   log(`Graphics card in use: ${card.name}${power < 100 ? `, held to ${power}% of its time` : ""}`);
   const earnings = earningsTracker(node, address);
@@ -948,12 +957,18 @@ async function mineWithCard(
   let blocks = 0;
   let rate = 0;
   let reportAt = Date.now();
+  let showStatistics = true;
+  let refusedBlocks = 0;
+  const statistics = () => minerStatisticsRows({ device: card.name, worker, rate, hashes: totalHashes,
+    elapsedMs: Date.now() - startedAt, accepted: sender?.stats.accepted ?? 0,
+    rejected: sender?.stats.rejected ?? refusedBlocks, weight: sender?.stats.weight ?? 0,
+    blocks: sender?.stats.blocks ?? blocks, pooled: !!pool, failed: sender?.stats.failed ?? 0 });
 
   liveScreen(
     plain,
     `BRINKCOIN MINER · graphics card · ${pool ? "pool" : "solo"}`,
     () => [
-      ["Card", card.name],
+      ...(showStatistics ? statistics() : [["Statistics", "Hidden · press S to show"] as [string, string]]),
       [pool ? "Pool" : "Node", pool ?? node],
       ["Difficulty", bits ? `${bits} bits${pool && target ? ` · your shares at ${target} bits` : ""}` : "waiting for work"],
       sender
@@ -966,7 +981,7 @@ async function mineWithCard(
       ["Card power", `${power}%${paused ? " · PAUSED (press P to resume)" : ""}`],
     ],
     () => rate,
-    "P pause or resume · + and - card power · Q quit with a summary · --plain for a scrolling log",
+    "S statistics · P pause/resume · +/- power · Q quit · --plain scrolling log",
   );
 
   /** What this session did, written when the miner is stopped. */
@@ -983,6 +998,7 @@ async function mineWithCard(
     const lines = [
       "",
       "Mining stopped. This session:",
+      ...statistics().map(([name, value]) => `  ${name.padEnd(14)} ${value}`),
       `  Time         ${pad(Math.floor(seconds / 3600))}:${pad(Math.floor(seconds / 60) % 60)}:${pad(Math.floor(seconds) % 60)}`,
       `  Average      ${formatRate(totalHashes / seconds)}`,
       sender
@@ -996,9 +1012,13 @@ async function mineWithCard(
     process.exit(0);
   };
   process.on("SIGINT", quit);
-  if (screen) {
-    minerKeys((key) => {
+  minerKeys((key) => {
       if (key === "quit") return quit();
+      if (key === "statistics") {
+        if (screen) { showStatistics = !showStatistics; screen.refresh(); }
+        else console.log(statistics().map(([name, value]) => `${name.padEnd(14)} ${value}`).join("\n"));
+        return;
+      }
       if (key === "pause") {
         paused = !paused;
         log(paused ? "Paused: the card is resting. Press P to mine again." : "Mining again.");
@@ -1010,7 +1030,6 @@ async function mineWithCard(
         }
       }
     });
-  }
 
   /** Aims at about one share every five seconds. */
   const wantedExtra = () => {
@@ -1166,6 +1185,7 @@ async function mineWithCard(
             blocks++;
             log(`Block #${mined.index} found and accepted. Reward: ${mined.txs[0]?.amount ?? 0} ${COIN.symbol}`);
           } catch (error) {
+            refusedBlocks++;
             log(`Block #${mined.index} refused: ${error instanceof Error ? error.message : ""}`);
           }
           prefix = "";
@@ -1285,6 +1305,8 @@ async function runBenchmark(o: Options) {
 }
 
 async function runMiner(o: Options) {
+  const { worker } = minerIdentity(o.flags);
+  log(`Algorithm: BrinkHash · worker: ${worker} (local label; pool accounts use your BRK address).`);
   const dir = flag(o, "data", "brinkcoin-data");
   const node = trimUrl(flag(o, "node", DEFAULT_NODE));
   // A bare --pool means the online pool hosted by the Brinkcoin site.
@@ -1307,7 +1329,7 @@ async function runMiner(o: Options) {
     if (card) {
       log(`Mining ${pool ? `in the pool ${pool}` : `solo on ${node}`} with the graphics card.`);
       log(`Earnings go to ${address}`);
-      return mineWithCard(card, open, node, pool, address, plain, power);
+      return mineWithCard(card, open, node, pool, address, plain, power, worker);
     }
     log("No graphics card available: mining with the processor.");
   }
@@ -1318,6 +1340,17 @@ async function runMiner(o: Options) {
   /** Hashes counted since the live screen last looked, one second ago. */
   let second = 0;
   let found = 0;
+  let rejected = 0;
+  let failed = 0;
+  let weight = 0;
+  let poolBlocks = 0;
+  let totalHashes = 0;
+  let rate = 0;
+  let showStatistics = true;
+  const startedAt = Date.now();
+  const statistics = () => minerStatisticsRows({ device: `CPU · ${threads} threads (no GPU)`, worker,
+    rate, hashes: totalHashes, elapsedMs: Date.now() - startedAt, accepted: found, rejected,
+    weight, blocks: pool ? poolBlocks : found, pooled: !!pool, failed });
   let onHit: (hit: Hit) => void = () => {};
 
   const stop = () => {
@@ -1335,6 +1368,7 @@ async function runMiner(o: Options) {
         if (m.hashes) {
           hashes += m.hashes;
           second += m.hashes;
+          totalHashes += m.hashes;
         }
         if (m.hit && workers.includes(worker)) onHit(m.hit);
       });
@@ -1366,7 +1400,7 @@ async function runMiner(o: Options) {
           found++;
           log(`Block #${header.index} found and accepted. Reward: ${header.txs[0]?.amount ?? 0} ${COIN.symbol}`);
         })
-        .catch((error: Error) => log(`Block #${header.index} refused: ${error.message}`));
+        .catch((error: Error) => { rejected++; log(`Block #${header.index} refused: ${error.message}`); });
     });
   };
 
@@ -1387,9 +1421,13 @@ async function runMiner(o: Options) {
         request(`${pool}/share`, { jobId: sentFor, address, nonce: base + hit.nonce })
           .then((r) => {
             found++;
-            if (r.block) log("That share was a block: the pool is splitting the reward.");
+            weight += isInt(r?.weight) && r.weight > 0 ? r.weight : 1;
+            if (r.block) { poolBlocks++; log("That share was a block: the pool is splitting the reward."); }
           })
-          .catch(() => {});
+          .catch((error: Error) => {
+            if (error instanceof Unreachable) { failed++; log("No pool reply: share delivery unconfirmed."); }
+            else { rejected++; log(`Share refused: ${error.message}`); }
+          });
       },
       step,
     );
@@ -1411,7 +1449,7 @@ async function runMiner(o: Options) {
     plain,
     `BRINKCOIN MINER · processor · ${pool ? "pool" : "solo"}`,
     () => [
-      ["Threads", String(threads)],
+      ...(showStatistics ? statistics() : [["Statistics", "Hidden · press S to show"] as [string, string]]),
       [pool ? "Pool" : "Node", pool ?? node],
       [pool ? "Shares" : "Blocks found", pool ? `${found} accepted` : String(found)],
       ["Wallet", earnings().replace(/^ · /, "") || "reading the balance..."],
@@ -1420,10 +1458,24 @@ async function runMiner(o: Options) {
     () => {
       const now = second;
       second = 0;
+      rate = now;
       return now;
     },
+    "S statistics · Q quit · --plain scrolling log (CPU fallback)",
   );
+  minerKeys((key) => {
+    if (key === "statistics") {
+      if (screen) { showStatistics = !showStatistics; screen.refresh(); }
+      else console.log(statistics().map(([name, value]) => `${name.padEnd(14)} ${value}`).join("\n"));
+    } else if (key === "quit") {
+      stop();
+      if (process.stdin.isTTY && !lineReader) process.stdin.setRawMode(false);
+      process.stdout.write(`\nMining stopped. This session:\n${statistics().map(([name, value]) => `${name.padEnd(14)} ${value}`).join("\n")}\n`);
+      process.exit(0);
+    }
+  });
   setInterval(() => {
+    if (!screen) rate = hashes / 10;
     if (!screen) log(`${formatRate(hashes / 10)} · ${found} ${pool ? "shares accepted" : "blocks found"}${earnings()}`);
     hashes = 0;
   }, 10_000);
@@ -1631,7 +1683,9 @@ const HELP = `Brinkcoin (${COIN.symbol}) — node, wallet, miner and pool
 Mining uses the graphics card (Nvidia, AMD or Intel) when there is one,
 otherwise the processor. Add --cpu to force the processor.
 The miner shows a live screen (speed, shares, estimate, balance); add --plain for a plain scrolling log.
-On the live screen: P pauses or resumes, + and - change the card's power, Q stops with a summary.
+Mining also accepts: brinkcoin --algorithm brinkhash --pool <HTTP URL> --wallet <address> --worker rig-1
+Worker is a local label; the pool pays by BRK address. One GPU at a time.
+On the live screen: S toggles device statistics, P pauses or resumes, + and - change the card's power, Q stops with a summary.
 A card that stops answering is restarted by the miner itself.
 
 Without --node, the programs talk to the online node of the Brinkcoin site.
@@ -3049,8 +3103,10 @@ function main() {
 async function start() {
   const argv = process.argv.slice(2);
   // Options may come without a command: the menu then opens with them.
-  const command = argv[0]?.startsWith("--") ? undefined : argv[0];
-  const o = parseArgs(command === undefined ? argv : argv.slice(1));
+  const explicitCommand = argv[0]?.startsWith("--") ? undefined : argv[0];
+  const o = parseArgs(explicitCommand === undefined ? argv : argv.slice(1));
+  const command = explicitCommand ?? (o.flags["algorithm"] ? "mine" : undefined);
+  if (command === "mine") minerIdentity(o.flags);
   const chosenNode = o.flags["node"]?.at(-1);
   if (chosenNode && chosenNode !== "true") DEFAULT_NODE = trimUrl(chosenNode);
   const usesOnlineNode =

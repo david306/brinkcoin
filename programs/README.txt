@@ -40,14 +40,24 @@ program is not signed: click "More info", then "Run anyway".
 
 BEFORE YOU START
 ----------------
-VERSION 15: A MORE COMPLETE MINER
+VERSION 17: MINER COMMAND AND DEVICE STATISTICS
+  brinkcoin.exe --algorithm brinkhash --pool https://mybrinkcoin.com/api/public/pool --wallet YOUR-BRK-ADDRESS --worker rig-1
+  You can also keep the old "brinkcoin mine ..." commands. Only BrinkHash is
+  supported. Edit ADDRESS, WORKER, POOL, POWER and CARD in mine-pool.bat/.sh.
+  Worker is a local label; the pool still groups payments by BRK address.
+  Device #0 shows real current and session-average speed, accepted/refused
+  share counts, weighted work, pool blocks and elapsed time. One card at a
+  time. Temperature, fan speed and hardware wattage are not measured.
+  S shows/hides the statistics on the live screen; in --plain it prints them.
+
+MINER FEATURES
   Speed test:  brinkcoin benchmark   (or B in the menu). It measures your card
                for 15 seconds and estimates the BRK a day, solo and in the pool.
                Nothing is mined and nothing is sent.
   Live screen: an estimate of the BRK a day at your speed, and in the pool what
                the pool owes you before the next payout. These are averages
                from today's network speed, not promises.
-  Keys:        P pauses or resumes, + and - change the card's power by 10%,
+  Keys:        S shows statistics. P pauses or resumes, + and - change the card's power by 10%,
                Q stops and shows a summary of the session.
   Refusals:    when the pool refuses a share, the screen says why.
   Recovery:    a card that stops answering is restarted by the miner itself.

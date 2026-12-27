@@ -8,6 +8,9 @@ ADDRESS="PUT-YOUR-BRK-ADDRESS-HERE"
 # CARD is fast (most powerful card) or eco (integrated or economical card).
 POWER=100
 CARD=fast
+# WORKER is a local rig label (not a separate pool account).
+WORKER=rig-1
+POOL="https://mybrinkcoin.com/api/public/pool"
 
 cd "$(dirname "$0")" || exit 1
 if [ "$ADDRESS" = "PUT-YOUR-BRK-ADDRESS-HERE" ]; then
@@ -15,4 +18,4 @@ if [ "$ADDRESS" = "PUT-YOUR-BRK-ADDRESS-HERE" ]; then
   echo "Open this file in a text editor and put your BRK address in place of PUT-YOUR-BRK-ADDRESS-HERE."
   exit 1
 fi
-exec ./brinkcoin mine --wallet "$ADDRESS" --power "$POWER" --card "$CARD" --pool
+exec ./brinkcoin --algorithm brinkhash --pool "$POOL" --wallet "$ADDRESS" --worker "$WORKER" --power "$POWER" --card "$CARD"

@@ -11,6 +11,9 @@ rem  Optional: POWER is how much of its time the graphics card works (10 to 100)
 rem  CARD is fast (most powerful card) or eco (integrated or economical card).
 set POWER=100
 set CARD=fast
+rem WORKER is a local rig label (not a separate pool account).
+set WORKER=rig-1
+set POOL=https://mybrinkcoin.com/api/public/pool
 
 cd /d "%~dp0"
 if "%ADDRESS%"=="PUT-YOUR-BRK-ADDRESS-HERE" (
@@ -19,5 +22,5 @@ if "%ADDRESS%"=="PUT-YOUR-BRK-ADDRESS-HERE" (
   pause
   exit /b 1
 )
-brinkcoin.exe mine --wallet %ADDRESS% --power %POWER% --card %CARD% --pool
+brinkcoin.exe --algorithm brinkhash --pool "%POOL%" --wallet "%ADDRESS%" --worker "%WORKER%" --power %POWER% --card %CARD%
 pause
